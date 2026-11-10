@@ -14,9 +14,11 @@ set -euo pipefail
 
 NC="${1:-nextcloud-aio-nextcloud}"
 APP=/var/www/html/custom_apps/memories
+STAGE=/var/www/html/.memories-deploy
 SRC="$(cd "$(dirname "$0")/.." && pwd)"
 BACKUP="$(dirname "$SRC")/memories-backup-$(date +%Y%m%d-%H%M%S)"
 TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
 DIST="$TMP/memories"
 # Build as the invoking user even under sudo, so repo files never end up root-owned
 OWNER="${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}"
@@ -53,11 +55,14 @@ cp -R "$SRC"/{appinfo,l10n,img,js,lib,templates,bin-ext,COPYING} "$SRC"/exiftest
 cp "$TMP/go-vod-amd64" "$DIST/bin-ext/go-vod-amd64"
 
 echo "==> Installing fork $fork into $NC"
+# Stage outside the apps dir, then swap, so a failed copy leaves the old app in place
+docker exec "$NC" rm -rf "$STAGE" "$STAGE.old"
+docker cp "$DIST" "$NC:$STAGE"
+docker exec "$NC" chown -R www-data:www-data "$STAGE"
 occ maintenance:mode --on
-trap 'occ maintenance:mode --off' EXIT
-docker exec "$NC" rm -rf "$APP"
-docker cp "$DIST" "$NC:$APP"
-docker exec "$NC" chown -R www-data:www-data "$APP"
+trap 'occ maintenance:mode --off; rm -rf "$TMP"' EXIT
+docker exec "$NC" sh -c "mv '$APP' '$STAGE.old' && mv '$STAGE' '$APP' || { [ -d '$APP' ] || mv '$STAGE.old' '$APP'; exit 1; }"
+docker exec "$NC" rm -rf "$STAGE.old"
 # Drop Memories' cached go-vod copy and stop the running one; it restarts on demand
 docker exec "$NC" find /tmp -maxdepth 1 -type f -name 'go-vod-*' -delete
 docker exec "$NC" pkill -f go-vod- || true
@@ -65,7 +70,7 @@ docker exec "$NC" pkill -f go-vod- || true
 docker exec "$NC" find /tmp -maxdepth 1 -name 'exiftool-*' -exec rm -rf {} +
 occ config:system:delete memories.exiftool
 occ config:system:delete memories.exiftool_no_local
-trap - EXIT
+trap 'rm -rf "$TMP"' EXIT
 occ maintenance:mode --off
 occ upgrade # refuses to run in maintenance mode
 occ maintenance:repair
@@ -73,5 +78,4 @@ occ maintenance:repair
 echo "==> Restarting $NC"
 docker restart "$NC" >/dev/null
 
-rm -rf "$TMP"
 echo "==> Done. Backup of the previous app: $BACKUP"

@@ -34,6 +34,7 @@ use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
+use OCP\AppFramework\Http\Attribute\UserRateLimit;
 use OCP\AppFramework\Http\DataDisplayResponse;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\Files\File;
@@ -201,6 +202,7 @@ final class VideoController extends GenericApiController
      * Saved next to the video, or in the user's frames folder if not writable there.
      */
     #[NoAdminRequired]
+    #[UserRateLimit(limit: 20, period: 60)]
     public function frame(int $fileid, float $time): Http\Response
     {
         return Util::guardEx(function () use ($fileid, $time) {
@@ -235,8 +237,12 @@ final class VideoController extends GenericApiController
                 Exif::setExif($tmp, VideoFrame::exif($info['datetaken'], $info['exif'] ?? [], $time));
 
                 $name = $folder->getNonExistingName(VideoFrame::name($video->getName(), $time));
-                $file = $folder->newFile($name, fopen($tmp, 'r'));
+                $src = fopen($tmp, 'r');
+                $file = $folder->newFile($name, $src);
             } finally {
+                if (\is_resource($src ?? null)) {
+                    fclose($src);
+                }
                 @unlink($tmp);
             }
 

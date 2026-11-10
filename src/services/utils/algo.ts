@@ -147,3 +147,13 @@ export function humanFileSize(size: number): string {
   const i = Math.floor(Math.log(size) / Math.log(1024));
   return `${(size / 1024 ** i).toFixed(2)} ${['B', 'kB', 'MB', 'GB', 'TB'][i]}`;
 }
+
+/** Escape XML special characters */
+export function escapeXml(input: string) {
+  return input
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}

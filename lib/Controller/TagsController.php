@@ -55,6 +55,16 @@ final class TagsController extends GenericApiController
                 throw Exceptions::ForbiddenFileUpdate($file->getName());
             }
 
+            // Validate permissions for all tags before changing any assignments
+            $user = Util::getUser();
+            $tm = \OC::$server->get(\OCP\SystemTag\ISystemTagManager::class);
+            $tagIds = array_values(array_unique(array_map(static fn ($t): string => (string) $t, array_merge($add ?? [], $remove ?? []))));
+            foreach ($tm->getTagsByIds($tagIds) as $tag) {
+                if (!$tm->canUserSeeTag($tag, $user) || !$tm->canUserAssignTag($tag, $user)) {
+                    throw Exceptions::Forbidden('Not allowed to assign or remove this tag');
+                }
+            }
+
             // Get mapper from tags to objects
             $om = \OC::$server->get(\OCP\SystemTag\ISystemTagObjectMapper::class);
 
