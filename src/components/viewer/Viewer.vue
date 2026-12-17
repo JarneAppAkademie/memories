@@ -1263,6 +1263,14 @@ export default defineComponent({
         this.photoswipe?.element?.classList.add('pswp--ui-visible');
       }
 
+      // Focused controls and the video player handle Space themselves
+      const target = e.target as HTMLElement | null;
+      const ownSpace = target?.closest?.('button, input, textarea, select, [contenteditable], media-player');
+      if (e.key === ' ' && this.selection.active && !ownSpace) {
+        e.preventDefault();
+        if (!e.repeat) this.toggleSelected();
+      }
+
       if (e.key === 'F' && e.shiftKey) {
         this.refs().outer?.requestFullscreen();
       }
