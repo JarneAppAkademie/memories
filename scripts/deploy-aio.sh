@@ -22,6 +22,7 @@ trap 'rm -rf "$TMP"' EXIT
 DIST="$TMP/memories"
 # Build as the invoking user even under sudo, so repo files never end up root-owned
 OWNER="${SUDO_UID:-$(id -u)}:${SUDO_GID:-$(id -g)}"
+chown "$OWNER" "$TMP"
 
 occ() { docker exec --user www-data "$NC" php occ "$@"; }
 
