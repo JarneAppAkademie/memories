@@ -1571,7 +1571,11 @@ export default defineComponent({
      * Update album selection for current photo
      */
     updateAlbums() {
-      _m.modals.updateAlbums([this.currentPhoto!]);
+      if (this.selection.size) {
+        utils.bus.emit('memories:selection:albums', null);
+      } else {
+        _m.modals.updateAlbums([this.currentPhoto!]);
+      }
     },
   },
 });

@@ -309,6 +309,7 @@ export default defineComponent({
     utils.bus.on('memories:fragment:pop:selection', this.clear);
     utils.bus.on('memories:fragment:pop:viewer', this.selectionChanged);
     utils.bus.on('memories:selection:toggle', this.toggleFromViewer);
+    utils.bus.on('memories:selection:albums', this.addSelectionToAlbum);
   },
 
   beforeUnmount() {
@@ -317,6 +318,7 @@ export default defineComponent({
     utils.bus.off('memories:fragment:pop:selection', this.clear);
     utils.bus.off('memories:fragment:pop:viewer', this.selectionChanged);
     utils.bus.off('memories:selection:toggle', this.toggleFromViewer);
+    utils.bus.off('memories:selection:albums', this.addSelectionToAlbum);
     utils.bus.emit('memories:selection:changed', { active: false, size: 0 });
   },
 
@@ -371,6 +373,10 @@ export default defineComponent({
     /** Toggle selection of the photo shown in the viewer */
     toggleFromViewer(photo: IPhoto) {
       if (this.show) this.selectPhoto(photo);
+    },
+
+    addSelectionToAlbum() {
+      this.addToAlbum(this.selection);
     },
 
     /** Is the selection empty */

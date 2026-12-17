@@ -52,6 +52,8 @@ export type BusEvent = {
   'memories:selection:changed': { active: boolean; size: number };
   /** Toggle selection of this photo in the timeline */
   'memories:selection:toggle': IPhoto;
+  /** Add the timeline selection to albums */
+  'memories:selection:albums': null;
 
   /** NativeX database was updated */
   'nativex:db:updated': null;
