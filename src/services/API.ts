@@ -144,6 +144,10 @@ export class API {
     return gen(`${BASE}/image/favorite/{id}`, { id });
   }
 
+  static IMAGE_ALBUM(id: number) {
+    return gen(`${BASE}/image/album/{id}`, { id });
+  }
+
   static IMAGE_DECODABLE(id: number, etag?: string) {
     return tok(API.Q(gen(`${BASE}/image/decodable/{id}`, { id }), { etag }));
   }

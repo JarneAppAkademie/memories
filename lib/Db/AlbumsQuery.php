@@ -119,6 +119,29 @@ final class AlbumsQuery
     }
 
     /**
+     * Add a file to an album, like Photos' AlbumMapper::addFile.
+     *
+     * @param string $owner owner of the file
+     */
+    public function addFile(int $albumId, int $fileId, string $owner): void
+    {
+        $query = $this->connection->getQueryBuilder();
+        $query->insert('photos_albums_files')->values([
+            'album_id' => $query->createNamedParameter($albumId, IQueryBuilder::PARAM_INT),
+            'file_id' => $query->createNamedParameter($fileId, IQueryBuilder::PARAM_INT),
+            'added' => $query->createNamedParameter(time(), IQueryBuilder::PARAM_INT),
+            'owner' => $query->createNamedParameter($owner),
+        ])->executeStatement();
+
+        $query = $this->connection->getQueryBuilder();
+        $query->update('photos_albums')
+            ->set('last_added_photo', $query->createNamedParameter($fileId, IQueryBuilder::PARAM_INT))
+            ->where($query->expr()->eq('album_id', $query->createNamedParameter($albumId, IQueryBuilder::PARAM_INT)))
+            ->executeStatement()
+        ;
+    }
+
+    /**
      * Check if a file belongs to a user through an album.
      *
      * @return false|string owner of file if found

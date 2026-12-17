@@ -24,6 +24,7 @@ declare(strict_types=1);
 namespace OCA\Memories\Controller;
 
 use OCA\Memories\AppInfo\Application;
+use OCA\Memories\Db\AlbumsQuery;
 use OCA\Memories\Exceptions;
 use OCA\Memories\Exif;
 use OCA\Memories\Service;
@@ -350,6 +351,43 @@ final class ImageController extends GenericApiController
             }
 
             return new JSONResponse(['favorite' => $favorite], Http::STATUS_OK);
+        });
+    }
+
+    /**
+     * Add a file to an album the current user owns or collaborates on.
+     * Unlike WebDAV, this also works for album files owned by others.
+     *
+     * @param string $album $user/$name where $user is the owner of the album
+     */
+    #[NoAdminRequired]
+    public function album(int $id, string $album): Http\Response
+    {
+        return Util::guardEx(function () use ($id, $album) {
+            $uid = Util::getUID();
+            if (!Util::albumsIsEnabled()) {
+                throw Exceptions::NotEnabled('Photos');
+            }
+
+            $albums = \OCP\Server::get(AlbumsQuery::class);
+            $target = $albums->getIfAllowed($uid, $album);
+            $albumId = (int) ($target['album_id'] ?? 0);
+            if (!$target || ($target['user'] !== $uid && !$albums->userIsCollaborator($uid, $albumId))) {
+                throw Exceptions::NotFound("album {$album}");
+            }
+
+            // Check albums first: a miss in the user's folder sets up all their mounts
+            $file = $this->fs->getAlbumFile($id) ?? $this->fs->getUserFile($id);
+            if (!preg_match('/^(image|video)\//', $file->getMimetype())) {
+                throw Exceptions::BadRequest("{$file->getName()} is not a photo or video");
+            }
+
+            $owner = $file->getOwner()?->getUID() ?? throw Exceptions::NotFoundFile($id);
+            if (!$albums->hasFile($albumId, $id)) {
+                $albums->addFile($albumId, $id, $owner);
+            }
+
+            return new JSONResponse([], Http::STATUS_OK);
         });
     }
 
