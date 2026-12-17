@@ -512,8 +512,7 @@ export default defineComponent({
             this.config.albums_enabled &&
             !this.isLocal &&
             !this.routeIsPublic &&
-            this.canShare &&
-            !!this.currentPhoto?.imageInfo?.filename,
+            this.canShare,
         },
       ].filter((action) => action.if);
     },
