@@ -75,6 +75,10 @@ trap 'rm -rf "$TMP"' EXIT
 occ maintenance:mode --off
 occ upgrade # refuses to run in maintenance mode
 occ maintenance:repair
+# Script URLs only change with the app version, which is pinned; bump Nextcloud's
+# cachebuster or browsers and the service worker keep the previous frontend
+BUSTER="$(occ config:app:get theming cachebuster --default-value=0)"
+occ config:app:set theming cachebuster --value="$((BUSTER + 1))"
 # Routes are cached in APCu keyed on app versions; restart PHP so new routes apply
 echo "==> Restarting $NC"
 docker restart "$NC" >/dev/null
