@@ -110,14 +110,9 @@ final class Exif
             throw new \Exception("Failed to get local file: {$ex->getMessage()}");
         }
 
-        // Check if path is valid
+        // Check if path is found
         if (!\is_string($path)) {
             throw new \Exception('Failed to get local file path');
-        }
-
-        // Check if file is readable
-        if (!is_readable($path)) {
-            throw new \Exception("File is not readable: {$path}");
         }
 
         $exif = $this->getExifFromLocalPath($path);
@@ -138,6 +133,8 @@ final class Exif
      */
     public function getExifFromLocalPath(string $path): array
     {
+        $this->assertValidLocalFile($path);
+
         if (null !== $this->staticProc) {
             $this->ensureStaticExiftoolProc();
 
@@ -365,6 +362,8 @@ final class Exif
      */
     public function setExif(string $path, array $data): void
     {
+        $this->assertValidLocalFile($path);
+
         $data['SourceFile'] = $path;
         $raw = json_encode([$data], JSON_UNESCAPED_UNICODE);
         $cmd = array_merge($this->getExiftool(), [
@@ -430,6 +429,8 @@ final class Exif
 
     public function getBinaryExifProp(string $path, string $prop): string
     {
+        $this->assertValidLocalFile($path);
+
         $cmd = array_merge($this->getExiftool(), [$prop, '-n', '-b', $path]);
 
         try {
@@ -438,6 +439,17 @@ final class Exif
             error_log("Timeout reading from exiftool: [{$path}]");
 
             throw $ex;
+        }
+    }
+
+    /** Line breaks would inject arguments into the stay_open process */
+    private function assertValidLocalFile(string $path): void
+    {
+        if (preg_match('/[\r\n\x00]/', $path)) {
+            throw new \Exception('Invalid file path');
+        }
+        if (!is_file($path) || !is_readable($path)) {
+            throw new \Exception("File is not readable: {$path}");
         }
     }
 

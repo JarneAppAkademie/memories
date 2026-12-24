@@ -10,10 +10,10 @@ import type { AbortOpts } from '@services/utils/abort';
 /**
  * Get original onThisDay response.
  */
-export async function getOnThisDayRaw(opts?: AbortOpts) {
+export async function getOnThisDayRaw(opts?: AbortOpts & { now?: Date }) {
   const signal = opts?.signal;
   const dayIds: number[] = [];
-  const now = new Date();
+  const now = opts?.now ?? new Date();
   const nowUTC = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
 
   const dayRange = config.onthisday_day_range;

@@ -63,6 +63,8 @@ return [
         ['name' => 'Image#multipreview', 'url' => '/api/image/multipreview', 'verb' => 'POST'],
         ['name' => 'Image#info', 'url' => '/api/image/info/{id}', 'verb' => 'GET'],
         ['name' => 'Image#setExif', 'url' => '/api/image/set-exif/{id}', 'verb' => 'PATCH'],
+        ['name' => 'Image#favorite', 'url' => '/api/image/favorite/{id}', 'verb' => 'PATCH'],
+        ['name' => 'Image#album', 'url' => '/api/image/album/{id}', 'verb' => 'POST'],
         ['name' => 'Image#reindex', 'url' => '/api/image/reindex/{id}', 'verb' => 'POST'],
         ['name' => 'Image#decodable', 'url' => '/api/image/decodable/{id}', 'verb' => 'GET'],
         ['name' => 'Image#editImage', 'url' => '/api/image/edit/{id}', 'verb' => 'PUT'],
@@ -71,6 +73,7 @@ return [
         ['name' => 'Video#transcode', 'url' => '/api/video/transcode/{client}/{fileid}/{profile}', 'verb' => 'GET'],
         ['name' => 'Video#storyboard', 'url' => '/api/video/storyboard/{client}/{fileid}/{profile}', 'verb' => 'GET'],
         ['name' => 'Video#livephoto', 'url' => '/api/video/livephoto/{fileid}', 'verb' => 'GET'],
+        ['name' => 'Video#frame', 'url' => '/api/video/frame/{fileid}', 'verb' => 'POST'],
 
         ['name' => 'Download#request', 'url' => '/api/download', 'verb' => 'POST'],
         ['name' => 'Download#file', 'url' => '/api/download/{handle}', 'verb' => 'GET'],

@@ -25,6 +25,7 @@ namespace OCA\Memories\Controller;
 
 use OC\Preview\PreviewService;
 use OCA\Memories\AppInfo\Application;
+use OCA\Memories\Db\AlbumsQuery;
 use OCA\Memories\Db\FsManager;
 use OCA\Memories\Db\TimelineQuery;
 use OCA\Memories\Exceptions;
@@ -41,6 +42,8 @@ use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\IPreview;
 use OCP\IRequest;
+use OCP\ITagManager;
+use OCP\ITags;
 use OCP\IUserSession;
 use OCP\SystemTag\ISystemTagManager;
 use OCP\SystemTag\ISystemTagObjectMapper;
@@ -62,6 +65,8 @@ final class ImageController extends ApiController
         protected SystemConfig $systemConfig,
         protected Util $util,
         protected Index $index,
+        protected ITagManager $userTagManager,
+        protected AlbumsQuery $albumsQuery,
     ) {
         parent::__construct(Application::APPNAME, $request);
     }
@@ -364,6 +369,75 @@ final class ImageController extends ApiController
                 ['indexed' => true],
                 Http::STATUS_OK,
             );
+        });
+    }
+
+    /**
+     * Set the favorite state of a file for the current user.
+     * Unlike WebDAV, this also works for album files owned by others.
+     */
+    #[NoAdminRequired]
+    public function favorite(int $id, bool $favorite): Http\Response
+    {
+        return $this->util->guardEx(function () use ($id, $favorite) {
+            $tagger = $this->userTagManager->load('files') ?? throw Exceptions::NotLoggedIn();
+
+            // Check albums first: a miss in the user's folder sets up all their mounts
+            $file = $this->fs->getAlbumFile($id)
+                ?? $this->fs->getUserFolderFile($id)
+                ?? throw Exceptions::NotFoundFile($id);
+
+            $tags = $tagger->getTagsForObjects([$id]);
+            $current = \is_array($tags) && \in_array(ITags::TAG_FAVORITE, $tags[$id] ?? [], true);
+            if ($current !== $favorite) {
+                // Pass the path, since the file may not be in the user's folder
+                $ok = $favorite
+                    ? $tagger->tagAs($id, ITags::TAG_FAVORITE, $file->getPath())
+                    : $tagger->unTag($id, ITags::TAG_FAVORITE, $file->getPath());
+                if (!$ok) {
+                    throw Exceptions::Generic(new \Exception("Failed to favorite {$file->getName()}"));
+                }
+            }
+
+            return new JSONResponse(['favorite' => $favorite], Http::STATUS_OK);
+        });
+    }
+
+    /**
+     * Add a file to an album the current user owns or collaborates on.
+     * Unlike WebDAV, this also works for album files owned by others.
+     *
+     * @param string $album $user/$name where $user is the owner of the album
+     */
+    #[NoAdminRequired]
+    public function album(int $id, string $album): Http\Response
+    {
+        return $this->util->guardEx(function () use ($id, $album) {
+            $uid = $this->util->getUID();
+            if (!$this->systemConfig->albumsIsEnabled()) {
+                throw Exceptions::NotEnabled('Photos');
+            }
+
+            $target = $this->albumsQuery->getIfAllowed($uid, $album);
+            $albumId = (int) ($target['album_id'] ?? 0);
+            if (!$target || ($target['user'] !== $uid && !$this->albumsQuery->userIsCollaborator($uid, $albumId))) {
+                throw Exceptions::NotFound("album {$album}");
+            }
+
+            // Check albums first: a miss in the user's folder sets up all their mounts
+            $file = $this->fs->getAlbumFile($id)
+                ?? $this->fs->getUserFolderFile($id)
+                ?? throw Exceptions::NotFoundFile($id);
+            if (!preg_match('/^(image|video)\//', $file->getMimetype())) {
+                throw Exceptions::BadRequest("{$file->getName()} is not a photo or video");
+            }
+
+            $owner = $file->getOwner()?->getUID() ?? throw Exceptions::NotFoundFile($id);
+            if (!$this->albumsQuery->hasFile($albumId, $id)) {
+                $this->albumsQuery->addFile($albumId, $id, $owner);
+            }
+
+            return new JSONResponse([], Http::STATUS_OK);
         });
     }
 

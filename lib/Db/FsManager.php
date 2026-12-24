@@ -132,6 +132,9 @@ final class FsManager
             /** @var string[] $paths List of paths to add to root */
             if ($path = $this->getRequestFolder()) {
                 $paths = [$path];
+            } elseif ($this->request->getParam('fav')) {
+                // Favorites are explicit, so show them from anywhere
+                $paths = ['/'];
             } else {
                 $paths = $this->systemConfig->getTimelinePaths($uid);
             }

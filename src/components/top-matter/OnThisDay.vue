@@ -30,7 +30,7 @@
 </template>
 
 <script setup lang="ts">
-import { nextTick, computed, onMounted, ref, useTemplateRef } from 'vue';
+import { nextTick, computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue';
 import { useResizeObserver } from '@vueuse/core';
 
 import NcActions from '@nextcloud/vue/components/NcActions';
@@ -41,12 +41,14 @@ import { t } from '@services/l10n';
 import { config } from '@services/user-config';
 import { useRouteState } from '@services/route-state';
 import { isAbortError, useAbort } from '@services/utils/abort-vue';
+import { RenewingTimeout } from '@services/utils/renewing-timeout';
 import * as utils from '@services/utils/common';
 import * as dav from '@services/dav';
 
 import LeftMoveIcon from 'vue-material-design-icons/ChevronLeft.vue';
 import RightMoveIcon from 'vue-material-design-icons/ChevronRight.vue';
 import XImgFade from '@components/frame/XImgFade.vue';
+import { fetchImage } from '@components/frame/XImgCache';
 
 import type { IPhoto } from '@typings';
 
@@ -69,6 +71,7 @@ const hasRight = ref(false);
 const hasLeft = ref(false);
 const scrollStack = ref<number[]>([]);
 const abort = useAbort();
+const prefetchTimer = new RenewingTimeout();
 
 useResizeObserver(inner, onScroll);
 
@@ -82,6 +85,8 @@ onMounted(() => {
   void refresh();
 });
 
+onBeforeUnmount(() => prefetchTimer.clear());
+
 async function refresh(): Promise<void> {
   const signal = abort.renew();
 
@@ -93,7 +98,7 @@ async function refresh(): Promise<void> {
     signal.throwIfAborted();
     utils.applyAuids(cache);
     if (cache) {
-      years.value = process(cache);
+      years.value = process(cache, dayIdToday);
       void onLoad();
     }
     signal.throwIfAborted();
@@ -104,9 +109,13 @@ async function refresh(): Promise<void> {
     utils.applyAuids(photos);
     cacheData(cacheUrl, photos);
 
+    // Warm tomorrow's strip once today's is done
+    const tomorrow = new Date(Date.now() + 86400 * 1000);
+    prefetchTimer.set(() => void prefetch(tomorrow, signal), 5000);
+
     // Check if exactly same as cache
     if (cache?.length === photos.length && cache.every((p, i) => p.fileid === photos[i].fileid)) return;
-    years.value = process(photos);
+    years.value = process(photos, dayIdToday);
     void onLoad();
   } catch (e) {
     if (isAbortError(e)) return;
@@ -118,7 +127,25 @@ async function refresh(): Promise<void> {
   }
 }
 
-function process(photos: IPhoto[]): IYear[] {
+/** Cache the response and previews of another day so its first load is instant */
+async function prefetch(date: Date, signal: AbortSignal): Promise<void> {
+  try {
+    const dayId = utils.dateToDayId(date);
+    const cacheUrl = `/onthisday/${dayId}`;
+    if (await getCachedData(cacheUrl, { signal })) return;
+
+    const photos = await dav.getOnThisDayRaw({ now: date, signal });
+    utils.applyAuids(photos);
+    cacheData(cacheUrl, photos);
+
+    await Promise.allSettled(process(photos, dayId).map((y) => fetchImage(y.url, { signal })));
+  } catch (e) {
+    if (!isAbortError(e)) console.warn('Failed to prefetch On This Day:', e);
+  }
+}
+
+/** Group photos by anniversary, picking photos seeded by day so previews stay cached */
+function process(photos: IPhoto[], dayId: number): IYear[] {
   const list: IYear[] = [];
 
   let currentText = '';
@@ -155,14 +182,12 @@ function process(photos: IPhoto[]): IYear[] {
     yearObj.photos.push(photo);
   }
 
-  // For each year, randomly choose 10 photos to display
+  // For each year, choose photos to display and the preview
   for (const year of list) {
-    year.photos = utils.randomSubarray(year.photos, config.onthisday_photos_per_year);
-  }
-
-  // Choose preview photo
-  for (const year of list) {
-    year.preview ||= utils.randomChoice(year.photos);
+    const rand = utils.seededRandom(dayId * 10000 + year.year);
+    const picks = new Set(utils.randomSubarray(year.photos, config.onthisday_photos_per_year, rand));
+    year.photos = year.photos.filter((p) => picks.has(p)); // keep date order
+    year.preview = year.photos[0];
     year.url = utils.getPreviewUrl({
       photo: year.preview,
       msize: 512,

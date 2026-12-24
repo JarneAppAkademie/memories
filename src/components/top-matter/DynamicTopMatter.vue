@@ -1,5 +1,5 @@
 <template>
-  <div class="dtm-container" v-if="currentmatter || viewName">
+  <div class="dtm-container" v-if="currentmatter || viewName || routeIs.Base">
     <div v-if="viewName" class="header">{{ viewName }}</div>
     <component
       ref="child"
@@ -8,6 +8,7 @@
       :key="routerStatePath(route)"
       @load="emit('load')"
     />
+    <YearStrip v-if="routeIs.Base" />
   </div>
 </template>
 
@@ -20,11 +21,13 @@ import { routeIs } from '@services/router';
 import { routerStatePath } from '@services/route-state';
 import initstate from '@services/init-state';
 import * as strings from '@services/strings';
+import { routeYear } from '@services/years';
 
 import AlbumDynamicTopMatter from './AlbumDynamicTopMatter.vue';
 import FolderDynamicTopMatter from './FolderDynamicTopMatter.vue';
 import PlacesDynamicTopMatterVue from './PlacesDynamicTopMatter.vue';
 import OnThisDay from './OnThisDay.vue';
+import YearStrip from './YearStrip.vue';
 
 // Auto-hide top header on public shares if redundant
 import './PublicShareHeader';
@@ -45,6 +48,8 @@ const child = useTemplateRef<{
   refresh(): Promise<void>;
 }>('child');
 
+const year = computed(() => routeYear(route));
+
 const currentmatter = computed((): Component | null => {
   if (routeIs.Folders || (routeIs.FolderShare && initstate.shareType === 'folder')) {
     return markRaw(FolderDynamicTopMatter);
@@ -52,7 +57,7 @@ const currentmatter = computed((): Component | null => {
     return markRaw(PlacesDynamicTopMatterVue);
   } else if (routeIs.Albums) {
     return markRaw(AlbumDynamicTopMatter);
-  } else if (routeIs.Base && config.enable_top_memories) {
+  } else if (routeIs.Base && config.enable_top_memories && !year.value) {
     return markRaw(OnThisDay);
   }
 
@@ -66,7 +71,7 @@ const isReady = computed((): boolean => {
 
 /** Check if the component is content */
 const isContent = computed((): boolean => {
-  return !!currentmatter.value && (child.value?.isContent ?? false);
+  return !!year.value || (!!currentmatter.value && (child.value?.isContent ?? false));
 });
 
 /** Get view name for dynamic top matter */
@@ -81,6 +86,8 @@ const viewName = computed((): string => {
   if (routeIs.Public && !routeIs.FolderShare) {
     return initstate.shareTitle;
   }
+
+  if (year.value) return String(year.value);
 
   // Only static top matter for these routes
   if (routeIs.Tags || routeIs.People || routeIs.Places) {

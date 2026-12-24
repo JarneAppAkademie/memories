@@ -109,6 +109,7 @@ final class OtherController extends ApiController
                 // enabled apps
                 'systemtags_enabled' => $this->systemConfig->tagsIsEnabled(),
                 'albums_enabled' => $this->systemConfig->albumsIsEnabled(),
+                'link_sharing_enabled' => $this->systemConfig->linkSharingIsEnabled(),
                 'recognize_installed' => $this->systemConfig->recognizeIsInstalled(),
                 'recognize_enabled' => $this->systemConfig->recognizeIsEnabled(),
                 'facerecognition_installed' => $this->systemConfig->facerecognitionIsInstalled(),

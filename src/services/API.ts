@@ -141,6 +141,14 @@ export class API {
     return tok(gen(`${BASE}/image/set-exif/{id}`, { id }));
   }
 
+  static IMAGE_FAVORITE(id: number) {
+    return gen(`${BASE}/image/favorite/{id}`, { id });
+  }
+
+  static IMAGE_ALBUM(id: number) {
+    return gen(`${BASE}/image/album/{id}`, { id });
+  }
+
   static IMAGE_REINDEX(id: number) {
     return gen(`${BASE}/image/reindex/{id}`, { id });
   }
@@ -178,6 +186,10 @@ export class API {
         file,
       }),
     );
+  }
+
+  static VIDEO_FRAME(fileid: number) {
+    return gen(`${BASE}/video/frame/{fileid}`, { fileid });
   }
 
   static VIDEO_LIVEPHOTO(fileid: number) {

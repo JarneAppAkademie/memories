@@ -28,6 +28,22 @@ Very important.
 - Ship to master: `git fetch origin`, rebase `development` on `origin/master`, fast-forward `master`, push `master`.
 - Never force-push unless explicitly asked.
 
+## Fork (overrides Git and Release Flow)
+- Personal fork of `pulsejet/memories`; `origin` is the fork, `upstream` is pulsejet.
+- All work on `fork-9.0.1`, never on `master`; there is no `development`.
+- `master` mirrors upstream; merge it into `fork-9.0.1` to update (last: 9.1.0-alpha.2).
+- Version is pinned to `99.x` in info.xml and package.json.
+  - Stops Nextcloud AIO app updates from overwriting the fork.
+  - Bump it when upstream adds migrations; they only run on a version change.
+  - Upstream fixes no longer arrive on their own.
+- Deploy: push, then on the NAS `git pull && sudo scripts/deploy-aio.sh`.
+- No PHP, Go or Docker locally; phpunit, psalm and go tests only run on the NAS.
+- Fork additions: year view, grid zoom, select in viewer, album favorites
+  (`Image#favorite`), video frames (`Video#frame`, `Service/VideoFrame`), VA-API VBR,
+  resumable zip downloads (`Service/ResumableZip`).
+- Public links follow Nextcloud's `shareapi_allow_links`; the owner keeps them off.
+- No fork releases, tags or upstream PRs without asking.
+
 ## Main Release Flow
 - *Confirm each step with user*.
 - Verify versions in info.xml and package.json are committed (`git show HEAD:...`).

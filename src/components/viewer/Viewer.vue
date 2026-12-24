@@ -8,10 +8,17 @@
       'is-video': isVideo,
       'is-slideshow': !!slideshowTimer,
       'force-metadata': !!slideshowTimer && config.metadata_in_slideshow,
+      'frame-capture-open': !!frameCapturePlayer,
     }"
     @fullscreenchange="fullscreenChange"
   >
     <ImageEditor v-if="editorOpen && currentPhoto" :photo="currentPhoto" @close="editorOpen = false" />
+    <FrameCapture
+      v-if="frameCapturePlayer && currentPhoto"
+      :photo="currentPhoto"
+      :player="frameCapturePlayer"
+      @close="frameCapturePlayer = null"
+    />
 
     <!-- Loading indicator -->
     <XLoadingIcon class="loading-icon centered" v-if="loading" />
@@ -40,6 +47,25 @@
             <BackIcon :size="24" />
           </template>
         </NcButton>
+
+        <NcButton
+          v-if="selection.active && currentPhoto"
+          class="select-toggle"
+          :class="{ selected: currentSelected }"
+          variant="tertiary-no-background"
+          :aria-label="currentSelected ? t('memories', 'Deselect') : t('memories', 'Select')"
+          :title="currentSelected ? t('memories', 'Deselect') : t('memories', 'Select')"
+          @click="
+            beep();
+            toggleSelected();
+          "
+        >
+          <template #icon>
+            <CheckCircleIcon v-if="currentSelected" :size="24" />
+            <CheckCircleOutlineIcon v-else :size="24" />
+          </template>
+          {{ n('memories', '{n} selected', '{n} selected', selection.size, { n: selection.size }) }}
+        </NcButton>
       </div>
 
       <div class="top-bar" v-if="photoswipe">
@@ -62,7 +88,7 @@
         </NcActions>
       </div>
 
-      <div class="top-date" v-if="photoswipe">
+      <div class="top-date" v-if="photoswipe && !selection.active">
         <ViewerDateAddress :photo="currentPhoto" :two-lines="true" />
       </div>
 
@@ -104,7 +130,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, markRaw, nextTick, onMounted, reactive, ref, useTemplateRef, watch } from 'vue';
+import { computed, markRaw, nextTick, onMounted, reactive, ref, shallowRef, useTemplateRef, watch } from 'vue';
 
 import NcActions from '@nextcloud/vue/components/NcActions';
 import NcActionButton from '@nextcloud/vue/components/NcActionButton';
@@ -116,7 +142,7 @@ import { config } from '@services/user-config';
 import { windowDims } from '@services/viewport';
 import { routeIs } from '@services/router';
 import { API } from '@services/API';
-import { t } from '@services/l10n';
+import { t, n } from '@services/l10n';
 import { constants } from '@services/constants';
 import initstate from '@services/init-state';
 import { makeTapPatch } from '@services/compat/mobile-click';
@@ -128,6 +154,7 @@ import { RenewingTimeout } from '@services/utils/renewing-timeout';
 import * as nativex from '@native';
 
 import ImageEditor from './ImageEditor.vue';
+import FrameCapture from './FrameCapture.vue';
 import ViewerDateAddress from './ViewerDateAddress.vue';
 import ViewerBottomSheet from './ViewerBottomSheet.vue';
 import ViewerSheetGestures from './ViewerSheetGestures.vue';
@@ -146,6 +173,8 @@ import type { MediaPlayerElement } from 'vidstack/elements';
 
 import LivePhotoIcon from '@components/icons/LivePhoto.vue';
 import BackIcon from 'vue-material-design-icons/ArrowLeft.vue';
+import CheckCircleIcon from 'vue-material-design-icons/CheckCircle.vue';
+import CheckCircleOutlineIcon from 'vue-material-design-icons/CheckboxBlankCircleOutline.vue';
 import PanoramaSphereIcon from 'vue-material-design-icons/PanoramaSphereOutline.vue';
 import PanoramaHorizontalOutlineIcon from 'vue-material-design-icons/PanoramaHorizontalOutline.vue';
 import ShareIcon from 'vue-material-design-icons/ShareVariant.vue';
@@ -162,6 +191,7 @@ import EditFileIcon from 'vue-material-design-icons/FileEdit.vue';
 import AlbumRemoveIcon from 'vue-material-design-icons/BookRemove.vue';
 import AlbumIcon from 'vue-material-design-icons/ImageAlbum.vue';
 import RotateLeftIcon from 'vue-material-design-icons/RotateLeft.vue';
+import CameraIcon from 'vue-material-design-icons/CameraOutline.vue';
 
 type IViewerAction = {
   /** Identifier (optional) */
@@ -191,6 +221,8 @@ const loading = ref(0);
 const isOpen = ref(false);
 let originalTitle: string | null = null;
 const editorOpen = ref(false);
+/** Player of the video being captured from */
+const frameCapturePlayer = shallowRef<MediaPlayerElement | null>(null);
 
 const show = ref(false);
 const fullyOpened = ref(false);
@@ -232,6 +264,9 @@ const sidebarAbort = useAbort();
 /** Photo keys for which an imageInfo request is currently ongoing */
 const imageInfoLoading = new Set<string>();
 
+/** Timeline selection state */
+const selection = ref({ active: false, size: 0 });
+
 /** Tap-to-click patch handlers for viewer chrome buttons */
 const tapPatch = markRaw(
   makeTapPatch({
@@ -267,6 +302,7 @@ utils.useBus('memories:sidebar:closed', handleAppSidebarClose);
 utils.useBus('files:file:created', handleFileUpdated);
 utils.useBus('files:file:updated', handleFileUpdated);
 utils.useBus('memories:fragment:pop:viewer', close);
+utils.useBus('memories:selection:changed', (state) => (selection.value = state));
 
 /** Number of top bar buttons to show inline */
 const numInlineTopActions = computed((): number => {
@@ -303,7 +339,7 @@ const bottomActions = computed((): IViewerAction[] => {
 
   // Bottom bar uses a fixed independent order.
   const edit = actions.value.some((a) => a.id === 'edit') ? 'edit' : 'edit-metadata';
-  const order = ['share', edit, 'add-to-album', 'delete', 'remove-from-album'];
+  const order = ['share', edit, 'save-frame', 'add-to-album', 'delete', 'remove-from-album'];
 
   // Get all actions available in this order.
   return actions.value
@@ -317,6 +353,8 @@ const bottomActions = computed((): IViewerAction[] => {
         return { ...action, name: t('memories', 'Remove') };
       } else if (action.id === 'edit-metadata') {
         return { ...action, name: t('memories', 'Edit') };
+      } else if (action.id === 'save-frame') {
+        return { ...action, name: t('memories', 'Frame') };
       }
       return action;
     });
@@ -403,6 +441,13 @@ const actions = computed((): IViewerAction[] => {
       if: canEdit.value && !isVideo.value,
     },
     {
+      id: 'save-frame',
+      name: t('memories', 'Save frame'),
+      icon: markRaw(CameraIcon),
+      callback: openFrameCapture,
+      if: isVideo.value && !routeIs.Public && !isLocal.value,
+    },
+    {
       id: 'download',
       name: t('memories', 'Download'),
       icon: markRaw(DownloadIcon),
@@ -456,12 +501,7 @@ const actions = computed((): IViewerAction[] => {
       name: t('memories', 'Add to album'),
       icon: markRaw(AlbumIcon),
       callback: updateAlbums,
-      if:
-        config.albums_enabled &&
-        !isLocal.value &&
-        !routeIs.Public &&
-        canShare.value &&
-        !!currentPhoto.value?.imageInfo?.filename,
+      if: config.albums_enabled && !isLocal.value && !routeIs.Public && canShare.value,
     },
   ].filter((action) => action.if);
 });
@@ -486,6 +526,12 @@ const isLocal = computed((): boolean => {
   return utils.isLocalPhoto(currentPhoto.value!);
 });
 
+/** Is the current photo selected in the timeline */
+const currentSelected = computed((): boolean => {
+  // size is read so this re-evaluates on every toggle
+  return selection.value.size > 0 && Boolean((currentPhoto.value?.flag ?? 0) & constants.FLAG_SELECTED);
+});
+
 /** Is the current photo a favorite */
 const isFavorite = computed(() => {
   const p = currentPhoto.value;
@@ -495,7 +541,7 @@ const isFavorite = computed(() => {
 
 /** Allow closing the viewer */
 const allowClose = computed((): boolean => {
-  return !editorOpen.value && !dav.isSingleItem() && !slideshowTimer.value;
+  return !editorOpen.value && !frameCapturePlayer.value && !dav.isSingleItem() && !slideshowTimer.value;
 });
 
 /** Show edit buttons */
@@ -665,6 +711,7 @@ async function createBase(args: PhotoSwipeOptions) {
 
   // Refresh sidebar on change
   photoswipe.value.on('change', () => {
+    frameCapturePlayer.value = null;
     if (sidebarOpen.value) {
       openSidebar();
     }
@@ -733,6 +780,7 @@ async function createBase(args: PhotoSwipeOptions) {
     isOpen.value = false;
     fullyOpened.value = false;
     editorOpen.value = false;
+    frameCapturePlayer.value = null;
     sheetOpen.value = false;
     photoswipe.value = null;
     list.value = [];
@@ -976,6 +1024,11 @@ async function openDynamic(anchorPhoto: IPhoto, timeline: TimelineState) {
   pswp!.init();
 }
 
+/** Toggle selection of the current photo */
+function toggleSelected() {
+  if (currentPhoto.value) utils.bus.emit('memories:selection:toggle', currentPhoto.value);
+}
+
 /** Close the viewer */
 function close() {
   if (!isOpen.value) return;
@@ -1147,6 +1200,14 @@ async function openEditor() {
   editorOpen.value = true;
 }
 
+/** Pick a frame of the current video to save as a photo */
+function openFrameCapture() {
+  const player = photoswipe.value?.element?.querySelector<MediaPlayerElement>('.pswp__item.active media-player');
+  if (!player) return;
+  setBottomSheet(false);
+  frameCapturePlayer.value = player;
+}
+
 /** Share the current photo externally */
 function shareCurrent() {
   _m.modals.sharePhotos([currentPhoto.value!]);
@@ -1162,6 +1223,14 @@ function keydown(e: KeyboardEvent) {
 
   if (e.key === 'Tab') {
     photoswipe.value?.element?.classList.add('pswp--ui-visible');
+  }
+
+  // Focused controls and the video player handle Space themselves
+  const target = e.target as HTMLElement | null;
+  const ownSpace = target?.closest?.('button, input, textarea, select, [contenteditable], media-player');
+  if (e.key === ' ' && selection.value.active && !ownSpace) {
+    e.preventDefault();
+    if (!e.repeat) toggleSelected();
   }
 
   if (e.key === 'F' && e.shiftKey) {
@@ -1471,7 +1540,11 @@ function editMetadata(sections?: number[]) {
  * Update album selection for current photo
  */
 function updateAlbums() {
-  _m.modals.updateAlbums([currentPhoto.value!]);
+  if (selection.value.size) {
+    utils.bus.emit('memories:selection:albums', null);
+  } else {
+    _m.modals.updateAlbums([currentPhoto.value!]);
+  }
 }
 </script>
 
@@ -1514,6 +1587,11 @@ function updateAlbums() {
 
 .top-bar-left {
   left: 8px;
+  display: flex;
+
+  .select-toggle.selected :deep(.material-design-icon) {
+    color: var(--color-primary-element-light, var(--color-primary));
+  }
 }
 
 .top-bar {
@@ -1603,6 +1681,16 @@ function updateAlbums() {
   .memories-viewer:has(.pswp--ui-visible):not(.is-slideshow) & {
     opacity: 1;
     pointer-events: auto;
+  }
+}
+
+.frame-capture-open {
+  .top-bar,
+  .top-bar-left,
+  .top-date,
+  .viewer-mobile-actions,
+  :deep(media-video-layout) {
+    display: none;
   }
 }
 

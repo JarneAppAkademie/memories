@@ -32,7 +32,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, watch, markRaw, type ComputedRef } from 'vue';
+import { computed, onBeforeUnmount, ref, watch, markRaw, type ComputedRef } from 'vue';
 import { useRoute } from 'vue-router';
 
 import { showError } from '@services/utils/dialog';
@@ -167,6 +167,8 @@ const touchAnchor = ref<IPhoto | null>(null);
 const prevTouch = ref<Touch | null>(null);
 const touchTimer = ref(0);
 const touchMoved = ref(false);
+/** Long press while selecting, not dragged yet (release opens the viewer) */
+const touchHeld = ref(false);
 const touchPrevSel = ref<Selection | null>(null);
 const prevOver = ref<IPhoto | null>(null);
 const touchScrollInterval = ref(0);
@@ -265,7 +267,7 @@ const defaultActions: ISelectionAction[] = [
     name: t('memories', 'Add to album'),
     icon: markRaw(AlbumsIcon),
     callback: addToAlbum,
-    if: computed(() => config.albums_enabled && !routeIs.Albums),
+    if: computed(() => config.albums_enabled),
   },
   {
     id: 'face-move',
@@ -285,10 +287,17 @@ const defaultActions: ISelectionAction[] = [
 // Subscribe to global events
 utils.useBus('memories:albums:update', clear);
 utils.useBus('memories:fragment:pop:selection', clear);
+utils.useBus('memories:fragment:pop:viewer', selectionChanged);
+utils.useBus('memories:selection:toggle', toggleFromViewer);
+utils.useBus('memories:selection:albums', () => addToAlbum(selection.value));
 
 watch(show, (value) => {
   utils.fragment.if(value, utils.fragment.types.selection);
 });
+
+watch([show, size], () => utils.bus.emit('memories:selection:changed', { active: show.value, size: size.value }));
+
+onBeforeUnmount(() => utils.bus.emit('memories:selection:changed', { active: false, size: 0 }));
 
 function deleteSelectedPhotosById(delIds: number[], sel: Selection) {
   utils.bus.emit('memories:timeline:deleted', sel.photosFromFileIds(delIds));
@@ -302,9 +311,17 @@ function updateLoading(delta: number) {
 /** Trigger to update props from selection set */
 function selectionChanged() {
   const selected = Array.from(selection.value.values());
-  show.value = selected.length > 0;
+  // Selection mode survives deselecting everything inside the viewer
+  show.value = selected.length > 0 || (show.value && !!utils.fragment.viewer);
   size.value = selected.length;
   numLocal.value = selected.filter(utils.isLocalPhoto).length;
+}
+
+/** Toggle selection of the photo shown in the viewer, if this timeline owns it */
+function toggleFromViewer(photo: IPhoto) {
+  if (show.value && props.heads.get(photo.dayid)?.day.detail?.includes(photo)) {
+    selectPhoto(photo);
+  }
 }
 
 /** Is the selection empty */
@@ -343,7 +360,7 @@ function clickPhoto(photo: IPhoto, event: PointerEvent | null, rowIdx: number) {
   if (event?.pointerType === 'touch') return; // let touch events handle this
   if (event?.pointerType === 'mouse' && event?.button !== 0) return; // only left click for mouse
 
-  if (!empty() || event?.ctrlKey || event?.shiftKey) {
+  if (event?.ctrlKey || event?.shiftKey) {
     clickSelectionIcon(photo, event, rowIdx);
   } else {
     openViewer(photo);
@@ -389,7 +406,9 @@ function touchstartPhoto(photo: IPhoto, event: TouchEvent, rowIdx: number) {
   touchMoved.value = false;
   touchTimer.value = window.setTimeout(() => {
     if (touchAnchor.value === photo) {
-      selectPhoto(photo, true);
+      // While selecting, the anchor is selected only once a drag starts
+      if (show.value) touchHeld.value = true;
+      else selectPhoto(photo, true);
     }
     touchTimer.value = 0;
   }, 600);
@@ -398,11 +417,14 @@ function touchstartPhoto(photo: IPhoto, event: TouchEvent, rowIdx: number) {
 /** Tap off */
 function touchendPhoto(photo: IPhoto, event: TouchEvent, rowIdx: number) {
   if (photo.flag & constants.FLAG_PLACEHOLDER) return;
-  delete props.rows[rowIdx].virtualSticky;
+  delete props.rows[rowIdx]?.virtualSticky; // zooming replaces the rows
 
-  if (touchTimer.value && !touchMoved.value) {
+  if (touchHeld.value) {
+    openViewer(photo);
+  } else if (touchTimer.value && !touchMoved.value) {
     // Register a single tap, only if the touch hadn't moved at all
-    clickPhoto(photo, null, rowIdx);
+    if (show.value) selectPhoto(photo);
+    else clickPhoto(photo, null, rowIdx);
   }
 
   resetTouchParams();
@@ -411,6 +433,7 @@ function touchendPhoto(photo: IPhoto, event: TouchEvent, rowIdx: number) {
 function resetTouchParams() {
   touchAnchor.value = null;
   touchMoved.value = false;
+  touchHeld.value = false;
   prevOver.value = null;
 
   window.clearTimeout(touchTimer.value);
@@ -469,6 +492,19 @@ function touchmovePhoto(anchor: IPhoto, event: TouchEvent, rowIdx: number) {
 
   // This should never happen
   if (!touch) return;
+
+  // A held touch becomes a drag only once it leaves the anchor area
+  if (touchHeld.value) {
+    if (
+      prevTouch.value &&
+      Math.abs(prevTouch.value.clientX - touch.clientX) < 30 &&
+      Math.abs(prevTouch.value.clientY - touch.clientY) < 30
+    ) {
+      return;
+    }
+    touchHeld.value = false;
+  }
+
   prevTouch.value = touch;
 
   // Scroll if at top or bottom
@@ -982,12 +1018,14 @@ function openViewer(photo: IPhoto) {
 }
 
 defineExpose({
+  show,
   selectHead,
   clickSelectionIcon,
   clickPhoto,
   touchstartPhoto,
   touchendPhoto,
   touchmovePhoto,
+  resetTouchParams,
   clear,
   restoreDay,
   deselect,

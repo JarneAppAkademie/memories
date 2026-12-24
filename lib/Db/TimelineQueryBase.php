@@ -15,6 +15,7 @@ trait TimelineQueryBase
 {
     protected ?TimelineRoot $_root = null; // cache
     protected bool $_rootEmptyAllowed = false;
+    protected bool $_includeAlbumFiles = false;
 
     public function __construct(
         protected IDBConnection $connection,
@@ -23,6 +24,7 @@ trait TimelineQueryBase
         protected SystemConfig $systemConfig,
         protected Util $util,
         protected FsManager $fsManager,
+        protected AlbumsQuery $albumsQuery,
     ) {}
 
     public function allowEmptyRoot(bool $value = true): void

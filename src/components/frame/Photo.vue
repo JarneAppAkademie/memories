@@ -4,6 +4,7 @@
       class="p-outer fill-block"
       :class="{
         selected: data.flag & constants.FLAG_SELECTED,
+        selecting,
         placeholder: data.flag & constants.FLAG_PLACEHOLDER,
         leaving: data.flag & constants.FLAG_LEAVING,
         error: data.flag & constants.FLAG_LOAD_FAIL,
@@ -114,6 +115,8 @@ defineOptions({
 const props = defineProps<{
   data: IPhoto;
   day: IDay;
+  /** Selection mode is active */
+  selecting?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -388,6 +391,10 @@ $icon-size: $icon-half-size * 2;
 
   & {
     filter: invert(1) brightness(100);
+  }
+
+  .p-outer.selecting > & {
+    @include visible;
   }
 
   .p-outer.selected > & {

@@ -16,7 +16,7 @@
 
       <NcActions :inline="3">
         <NcActionButton
-          v-if="!routeIs.Public"
+          v-if="!routeIs.Public && config.link_sharing_enabled"
           :aria-label="t('memories', 'Share folder')"
           @click="share()"
           close-after-click

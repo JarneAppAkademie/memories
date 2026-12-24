@@ -265,6 +265,13 @@ final class SystemConfig
         return $this->appManager->isEnabledForUser('photos');
     }
 
+    /** Check if public link sharing is allowed */
+    public function linkSharingIsEnabled(): bool
+    {
+        return 'yes' === $this->appConfig->getValueString('core', 'shareapi_enabled', 'yes')
+            && 'yes' === $this->appConfig->getValueString('core', 'shareapi_allow_links', 'yes');
+    }
+
     /** Check if tags is enabled for this user */
     public function tagsIsEnabled(): bool
     {

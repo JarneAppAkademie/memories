@@ -10,7 +10,7 @@ use OCP\Http\Client\IClientService;
 
 final class BinExt
 {
-    public const EXIFTOOL_VER = '13.59';
+    public const EXIFTOOL_VER = '13.69';
     public const GOVOD_VER = '0.6.0';
     public const NX_VER_MIN = '1.1';
 

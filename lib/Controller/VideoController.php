@@ -31,6 +31,7 @@ use OCA\Memories\Exif;
 use OCA\Memories\HttpResponseException;
 use OCA\Memories\Service\BinExt;
 use OCA\Memories\Service\ServiceManager;
+use OCA\Memories\Service\VideoFrame;
 use OCA\Memories\Settings\SystemConfig;
 use OCA\Memories\Util;
 use OCP\AppFramework\ApiController;
@@ -38,12 +39,17 @@ use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
+use OCP\AppFramework\Http\Attribute\UserRateLimit;
 use OCP\AppFramework\Http\DataDisplayResponse;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\AppFramework\Http\RedirectResponse;
 use OCP\Files\File;
+use OCP\Files\Folder;
+use OCP\Files\NotFoundException;
 use OCP\Http\Client\IClientService;
+use OCP\IPreview;
 use OCP\IRequest;
+use OCP\ITempManager;
 use OCP\IURLGenerator;
 use Psr\Log\LoggerInterface;
 
@@ -61,6 +67,9 @@ final class VideoController extends ApiController
         protected ServiceManager $serviceManager,
         protected Util $util,
         protected IURLGenerator $urlGenerator,
+        protected VideoFrame $videoFrame,
+        protected ITempManager $tempManager,
+        protected IPreview $preview,
     ) {
         parent::__construct(Application::APPNAME, $request);
     }
@@ -207,6 +216,69 @@ final class VideoController extends ApiController
             $response->cacheFor(3600 * 24, false, false);
 
             return $response;
+        });
+    }
+
+    /**
+     * Save a full resolution frame of a video as a new photo.
+     * Saved next to the video, or in the user's frames folder if not writable there.
+     */
+    #[NoAdminRequired]
+    #[UserRateLimit(limit: 20, period: 60)]
+    public function frame(int $fileid, float $time): Http\Response
+    {
+        return $this->util->guardEx(function () use ($fileid, $time) {
+            if (!$this->util->isLoggedIn()) {
+                throw Exceptions::NotLoggedIn();
+            }
+            if (!is_finite($time) || $time < 0) {
+                throw Exceptions::BadRequest('Invalid time');
+            }
+
+            // Album files resolve to the owner's folder, so only write next to own files
+            $own = $this->fs->getUserFolderFile($fileid);
+            $video = $own ?? $this->fs->getAlbumFile($fileid) ?? throw Exceptions::NotFoundFile($fileid);
+            if (!str_starts_with($video->getMimeType(), 'video/')) {
+                throw Exceptions::BadRequest('Not a video');
+            }
+
+            $path = $video->getStorage()->getLocalFile($video->getInternalPath())
+                ?: throw Exceptions::BadRequest('[Video] File path missing');
+            $info = $this->tq->getInfoById($fileid, false);
+
+            $folder = $own?->getParent();
+            if (!$folder?->isCreatable()) {
+                $folder = $this->framesFolder();
+            }
+
+            $tmp = $this->tempManager->getTemporaryFile('.jpg')
+                ?: throw new \Exception('Failed to create temp file');
+
+            try {
+                $this->videoFrame->extract($path, $time, $tmp);
+                $this->exif->setExif($tmp, VideoFrame::exif($info['datetaken'], $info['exif'] ?? [], $time));
+
+                $name = $folder->getNonExistingName(VideoFrame::name($video->getName(), $time));
+                $src = fopen($tmp, 'r');
+                $file = $folder->newFile($name, $src);
+            } finally {
+                if (\is_resource($src ?? null)) {
+                    fclose($src);
+                }
+                @unlink($tmp);
+            }
+
+            try {
+                $this->preview->getPreview($file);
+            } catch (\Throwable) {
+                // the frame is saved; the preview is generated on demand
+            }
+
+            return new JSONResponse([
+                'fileid' => $file->getId(),
+                'basename' => $file->getName(),
+                'folder' => $this->util->getUserFolder()->getRelativePath($folder->getPath()),
+            ]);
         });
     }
 
@@ -420,6 +492,33 @@ final class VideoController extends ApiController
         array_multisort($scores, SORT_ASC, $liveFiles);
 
         return array_pop($liveFiles);
+    }
+
+    /**
+     * Frames folder inside the user's first timeline path.
+     */
+    private function framesFolder(): Folder
+    {
+        $userFolder = $this->util->getUserFolder();
+
+        try {
+            $root = $userFolder->get($this->systemConfig->getTimelinePaths($this->util->getUID())[0]);
+        } catch (NotFoundException) {
+            $root = $userFolder;
+        }
+        if (!$root instanceof Folder) {
+            $root = $userFolder;
+        }
+
+        $folder = $root->nodeExists(VideoFrame::FOLDER)
+            ? $root->get(VideoFrame::FOLDER)
+            : $root->newFolder(VideoFrame::FOLDER);
+
+        if (!$folder instanceof Folder || !$folder->isCreatable()) {
+            throw Exceptions::Forbidden('Cannot save to '.VideoFrame::FOLDER);
+        }
+
+        return $folder;
     }
 
     /**

@@ -79,25 +79,17 @@ export async function getAlbums(opts?: { fileid?: number } & AbortOpts) {
  * @returns Generator
  */
 export async function* addToAlbum(user: string, name: string, photos: IPhoto[], opts?: AbortOpts) {
-  // Get files data
-  const fileInfos = await base.getFiles(photos, { ignoreRoute: true, signal: opts?.signal });
-  const albumPath = getAlbumPath(user, name);
-
-  // Add each file
-  const calls = fileInfos.map((f) => async () => {
+  // Unlike DAV COPY, the API also works for album files owned by others
+  const album = `${user}/${name}`;
+  const calls = photos.map((photo) => async () => {
     try {
       opts?.signal?.throwIfAborted();
-      await client.copyFile(f.originalFilename, `${albumPath}/${f.basename}`, { signal: opts?.signal });
-      return f.fileid;
+      await axios.post(API.IMAGE_ALBUM(photo.fileid), { album }, { signal: opts?.signal });
+      return photo.fileid;
     } catch (e: any) {
       if (isAbortError(e)) throw e;
-      if (e.response?.status === 409) {
-        // File already exists, all good
-        return f.fileid;
-      }
-
-      showError(t('memories', 'Failed to add {filename} to album.', { filename: f.filename }));
-      console.error('DAV COPY error', e.response?.data);
+      showError(t('memories', 'Failed to add {filename} to album.', { filename: photo.basename ?? photo.fileid }));
+      console.error('Failed to add to album', photo, e.response?.data);
       return 0;
     }
   });

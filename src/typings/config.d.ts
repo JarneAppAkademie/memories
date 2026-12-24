@@ -17,6 +17,7 @@ declare module '@typings' {
     // enabled apps
     systemtags_enabled: boolean;
     albums_enabled: boolean;
+    link_sharing_enabled: boolean;
     recognize_installed: boolean;
     recognize_enabled: boolean;
     facerecognition_installed: boolean;

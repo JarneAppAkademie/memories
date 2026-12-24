@@ -123,6 +123,7 @@ const canShareHighRes = computed(
 );
 
 const canShareLink = computed(() => {
+  if (!config.link_sharing_enabled) return false;
   if (routeIs.Albums || !photos.value?.length || hasLocal.value) return false;
 
   // Check if all imageInfos are loaded (e.g. on viewer)

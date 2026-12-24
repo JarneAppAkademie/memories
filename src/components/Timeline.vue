@@ -69,6 +69,7 @@
               }"
               :data="photo"
               :day="item.day"
+              :selecting="selectionManager?.show"
               @select="selectionManager?.clickSelectionIcon(photo, $event, index)"
               @pointerdown="selectionManager?.clickPhoto(photo, $event, index)"
               @touchstart="selectionManager?.touchstartPhoto(photo, $event, index)"
@@ -146,6 +147,8 @@ import * as nativex from '@native';
 
 import { API, DaysFilterType } from '@services/API';
 import * as lens from '@services/lens';
+import { countYears, filterDaysByYear, routeYear, timelineYears } from '@services/years';
+import { setTimelineZoom, timelineZoom, zoomCols, zoomSize } from '@services/timeline-zoom';
 
 import type { RouteLocationNormalized } from 'vue-router';
 import type { IDay, IHeadRow, IPhoto, IPhotoRow, IRow } from '@typings';
@@ -153,6 +156,9 @@ import type { IDay, IHeadRow, IPhoto, IPhotoRow, IRow } from '@typings';
 const SCROLL_LOAD_DELAY = 100; // Delay in loading data when scrolling
 const DESKTOP_ROW_HEIGHT = 200; // Height of row on desktop
 const MOBILE_ROW_HEIGHT = 120; // Approx row height on mobile
+const DENSE_COLS = 6; // No large tiles from this many columns
+const PINCH_STEP = 1.3; // Finger distance ratio for one zoom step
+const WHEEL_STEP = 60; // Accumulated ctrl+wheel delta for one zoom step
 const ROW_NUM_LPAD = 16; // Number of rows to load before and after viewport
 
 defineOptions({
@@ -221,6 +227,13 @@ const scrollChangeTimer = new RenewingTimeout();
 /** Timer to debounce soft refreshes */
 const softRefreshTimer = new RenewingTimeout();
 
+/** Finger distance at the last pinch zoom step */
+let pinchDist = 0;
+/** Listeners of the pinch in progress */
+let pinchListeners: AbortController | null = null;
+/** Accumulated ctrl+wheel delta */
+let wheelDelta = 0;
+
 /** State for request cancellations */
 const abort = useAbort();
 const abortSignal = shallowRef<AbortSignal>(abort.signal);
@@ -246,6 +259,10 @@ onMounted(() => {
   // Timeline recycler init.
   recycler.value?.$el.addEventListener('scroll', scrollPositionChange, { passive: true });
 
+  // Pinch and ctrl+wheel zoom
+  recycler.value?.$el.addEventListener('touchstart', pinchStart, { passive: true });
+  recycler.value?.$el.addEventListener('wheel', wheelZoom, { passive: false });
+
   // Observe container and before slot sizes
   if (container.value?.$el) {
     resizeObserver = new ResizeObserver((entries) => {
@@ -267,12 +284,15 @@ onMounted(() => {
 
 onUnmounted(() => {
   recycler.value?.$el.removeEventListener('scroll', scrollPositionChange);
+  recycler.value?.$el.removeEventListener('touchstart', pinchStart);
+  recycler.value?.$el.removeEventListener('wheel', wheelZoom);
   resizeObserver?.disconnect();
 });
 
 watch(config, softRefresh);
 
 onBeforeUnmount(() => {
+  pinchListeners?.abort();
   resetState();
 });
 
@@ -439,7 +459,7 @@ function isMobileLayout() {
 }
 
 function allowBreakout() {
-  return windowDims.width <= 600 && !config.square_thumbs;
+  return windowDims.width <= 600 && !config.square_thumbs && numCols < DENSE_COLS;
 }
 
 /** Create new state */
@@ -557,8 +577,9 @@ function handleResizeWithDelay() {
 /**
  * Recompute static sizes of containers
  * @param load Whether to load or reflow visible days after recalculating layout
+ * @param zoomed Zoom changed, so re-layout even if the size did not
  */
-function recomputeSizes(load: boolean) {
+function recomputeSizes(load: boolean, zoomed = false) {
   // Get the container element
   const containerEl = container.value?.$el;
   if (!containerEl) return;
@@ -589,7 +610,7 @@ function recomputeSizes(load: boolean) {
     rowWidth = targetWidth;
   }
 
-  if (numCols && !heightChanged && !widthChanged) {
+  if (numCols && !heightChanged && !widthChanged && !zoomed) {
     // If the target size is the same, nothing else could have
     // possibly changed either, so just skip
     return;
@@ -597,18 +618,25 @@ function recomputeSizes(load: boolean) {
 
   if (isMobileLayout()) {
     // Mobile
-    numCols = Math.max(3, Math.floor(rowWidth / MOBILE_ROW_HEIGHT));
+    numCols = zoomCols(Math.max(3, Math.floor(rowWidth / MOBILE_ROW_HEIGHT)));
     rowHeight = Math.floor(rowWidth / numCols);
   } else {
     // Desktop
+    const size = zoomSize(DESKTOP_ROW_HEIGHT);
     if (config.square_thumbs) {
-      numCols = Math.max(3, Math.floor(rowWidth / DESKTOP_ROW_HEIGHT));
+      numCols = Math.max(timelineZoom.value < 0 ? 1 : 3, Math.floor(rowWidth / size));
       rowHeight = Math.floor(rowWidth / numCols);
     } else {
       // As a heuristic, assume all images are 4:3 landscape
-      rowHeight = DESKTOP_ROW_HEIGHT;
+      rowHeight = size;
       numCols = Math.ceil(rowWidth / ((rowHeight * 4) / 3));
     }
+  }
+
+  // Rebuild all rows for the new grid
+  if (zoomed && list.value.length > 0) {
+    void relayout();
+    return;
   }
 
   // Reflow if there are elements (this isn't an init call)
@@ -621,6 +649,115 @@ function recomputeSizes(load: boolean) {
 
     // Explicitly request a scroll event
     loadScrollView();
+  }
+}
+
+/** Rebuild all rows for the current grid, keeping the view on the same day */
+async function relayout() {
+  const signal = abort.signal;
+  const el = recycler.value!.$el;
+
+  // Height of each day including its header, in list order
+  const dayHeight = (head: IHeadRow) => head.size + (head.day.rows ?? []).reduce((h, r) => h + r.size, 0);
+
+  // Day at the top of the view and how far into it we are
+  let anchor: { dayId: number; frac: number } | null = null;
+  const top = el.scrollTop - beforeHeight.value;
+  let y = 0;
+  for (const head of top > 0 ? heads.value.values() : []) {
+    const height = dayHeight(head);
+    if (y + height > top) {
+      anchor = { dayId: head.dayId, frac: (top - y) / height };
+      break;
+    }
+    y += height;
+  }
+
+  // Placeholder rows; loaded days are laid out again when in view
+  const newList: IRow[] = [];
+  for (const head of heads.value.values()) {
+    const day = head.day;
+    day.rows = [];
+    newList.push(head);
+    for (let i = 0; i * numCols < day.count; i++) {
+      const row = addRow(day);
+      row.pct = Math.min(numCols, day.count - i * numCols);
+      newList.push(row);
+    }
+  }
+  list.value = newList;
+  sizedDays.clear();
+
+  // Scroll back to the same day once the new sizes are rendered
+  await nextTick();
+  if (signal.aborted) return;
+  y = beforeHeight.value;
+  for (const head of anchor ? heads.value.values() : []) {
+    const height = dayHeight(head);
+    if (head.dayId === anchor!.dayId) {
+      el.scrollTop = y + anchor!.frac * height;
+      break;
+    }
+    y += height;
+  }
+
+  await scrollerManager.value?.reflow();
+  if (signal.aborted) return;
+  scrollPositionChange();
+  scrollChange(currentStart.value, currentEnd.value, true);
+}
+
+/** Change the zoom by some steps; positive shows more photos */
+function zoomBy(steps: number) {
+  if (setTimelineZoom(timelineZoom.value + steps)) {
+    recomputeSizes(true, true);
+  }
+}
+
+function pinchDistance(touches: TouchList) {
+  return Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
+}
+
+function pinchStart(event: TouchEvent) {
+  if (event.touches.length !== 2) return;
+  pinchDist = pinchDistance(event.touches);
+  selectionManager.value?.resetTouchParams();
+
+  // A tile detached by the re-layout still gets the events of its touch, but they no longer bubble
+  pinchListeners?.abort();
+  pinchListeners = new AbortController();
+  const opts = { passive: true, signal: pinchListeners.signal };
+  for (const target of new Set([document, ...Array.from(event.touches, (touch) => touch.target)])) {
+    target.addEventListener('touchmove', pinchMove, opts);
+    target.addEventListener('touchend', pinchEnd, opts);
+    target.addEventListener('touchcancel', pinchEnd, opts);
+  }
+}
+
+function pinchMove(event: Event) {
+  const { touches } = event as TouchEvent;
+  if (touches.length !== 2) return;
+  const dist = pinchDistance(touches);
+  const ratio = dist / pinchDist;
+  if (ratio > PINCH_STEP || ratio < 1 / PINCH_STEP) {
+    pinchDist = dist;
+    zoomBy(ratio > 1 ? -1 : 1); // spreading fingers enlarges photos
+  }
+}
+
+function pinchEnd(event: Event) {
+  if ((event as TouchEvent).touches.length < 2) pinchListeners?.abort();
+}
+
+/** Ctrl+wheel and trackpad pinch on desktop */
+function wheelZoom(event: WheelEvent) {
+  if (!event.ctrlKey) return;
+  event.preventDefault(); // no browser zoom
+
+  wheelDelta += event.deltaY;
+  if (Math.abs(wheelDelta) >= WHEEL_STEP) {
+    zoomBy(Math.sign(wheelDelta));
+    wheelDelta = 0;
   }
 }
 
@@ -970,6 +1107,14 @@ async function fetchDays({
 async function processDays(data: IDay[], cache: boolean, signal?: AbortSignal) {
   if (!data) return;
   signal?.throwIfAborted();
+
+  // Year view of the main timeline
+  if (routeIs.Base) {
+    const year = routeYear(route);
+    const years = countYears(data);
+    if (data.length && (!year || years.length > 1)) timelineYears.value = years; // restored state is pre-filtered
+    if (year) data = filterDaysByYear(data, year);
+  }
 
   const newList: IRow[] = [];
   const newHeads: Map<number, IHeadRow> = new Map();
@@ -1766,6 +1911,7 @@ async function fetchLensSearch({
 .recycler {
   will-change: scroll-position;
   contain: strict;
+  touch-action: pan-y; // pinch zooms the grid, not the page
   height: 300px;
   width: 100%;
   transition: opacity 0.2s ease-in-out;

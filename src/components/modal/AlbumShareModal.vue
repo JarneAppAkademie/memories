@@ -25,7 +25,7 @@
       :album-name="album.basename"
       :collaborators="album.collaborators"
       :public-link="album.publicLink"
-      :allow-public-link="true"
+      :allow-public-link="config.link_sharing_enabled"
       v-slot="{ collaborators }"
     >
       <NcButton
@@ -61,6 +61,7 @@ import XLoadingIcon from '@components/XLoadingIcon.vue';
 import { useModal } from '@services/modal';
 import { t } from '@services/l10n';
 import { routeIs } from '@services/router';
+import { config } from '@services/user-config';
 import { isAbortError, useAbort } from '@services/utils/abort-vue';
 import * as utils from '@services/utils/common';
 import * as dav from '@services/dav';
