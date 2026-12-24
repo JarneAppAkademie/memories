@@ -39,6 +39,7 @@ Very important.
 - Fork additions: year view, grid zoom, select in viewer, album favorites
   (`Image#favorite`), video frames (`Video#frame`, `Service/VideoFrame`), VA-API VBR,
   resumable zip downloads (`Service/ResumableZip`).
+- Public links follow Nextcloud's `shareapi_allow_links`; the owner keeps them off.
 - No fork releases, tags or upstream PRs without asking.
 
 ## Main Release Flow

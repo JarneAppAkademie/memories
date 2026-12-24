@@ -25,7 +25,7 @@
       :album-name="album.basename"
       :collaborators="album.collaborators"
       :public-link="album.publicLink"
-      :allow-public-link="true"
+      :allow-public-link="config.link_sharing_enabled"
       v-slot="{ collaborators }"
     >
       <NcButton
@@ -53,6 +53,8 @@ import { showError } from '@nextcloud/dialogs';
 import NcButton from '@nextcloud/vue/components/NcButton';
 const NcTextField = defineAsyncComponent(() => import('@nextcloud/vue/components/NcTextField'));
 
+import UserConfig from '@mixins/UserConfig';
+
 import Modal from './Modal.vue';
 import ModalMixin from './ModalMixin';
 import AlbumCollaborators from './AlbumCollaborators.vue';
@@ -71,7 +73,7 @@ export default defineComponent({
     XLoadingIcon,
   },
 
-  mixins: [ModalMixin],
+  mixins: [UserConfig, ModalMixin],
 
   emits: [],
 

@@ -147,6 +147,7 @@ export default defineComponent({
     },
 
     canShareLink(): boolean {
+      if (!this.config.link_sharing_enabled) return false;
       if (this.routeIsAlbums || !this.photos?.length || this.hasLocal) return false;
 
       // Check if all imageInfos are loaded (e.g. on viewer)

@@ -109,6 +109,7 @@ final class OtherController extends GenericApiController
                 // enabled apps
                 'systemtags_enabled' => Util::tagsIsEnabled(),
                 'albums_enabled' => Util::albumsIsEnabled(),
+                'link_sharing_enabled' => Util::isLinkSharingEnabled(),
                 'recognize_installed' => Util::recognizeIsInstalled(),
                 'recognize_enabled' => Util::recognizeIsEnabled(),
                 'facerecognition_installed' => Util::facerecognitionIsInstalled(),

@@ -6,6 +6,7 @@ namespace OCA\Memories\Db;
 
 use OCA\Memories\ClustersBackend\AlbumsBackend;
 use OCA\Memories\ClustersBackend\Covers;
+use OCA\Memories\Util;
 use OCP\DB\QueryBuilder\IQueryBuilder;
 use OCP\DB\QueryBuilder\IQueryFunction;
 use OCP\IDBConnection;
@@ -278,10 +279,14 @@ final class AlbumsQuery
 
     /**
      * Get album object by token.
-     * Returns false if album link does not exist.
+     * Returns null if album link does not exist or link sharing is disabled.
      */
     public function getAlbumByLink(string $token): ?array
     {
+        if (!Util::isLinkSharingEnabled()) {
+            return null;
+        }
+
         $query = $this->connection->getQueryBuilder();
         $query->select('pa.*')
             ->from('photos_albums', 'pa')

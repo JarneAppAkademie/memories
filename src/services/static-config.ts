@@ -139,6 +139,7 @@ class StaticConfig {
       // enabled apps
       systemtags_enabled: false,
       albums_enabled: false,
+      link_sharing_enabled: false,
       recognize_installed: false,
       recognize_enabled: false,
       facerecognition_installed: false,
