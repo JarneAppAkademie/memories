@@ -185,8 +185,9 @@ function process(photos: IPhoto[], dayId: number): IYear[] {
   // For each year, choose photos to display and the preview
   for (const year of list) {
     const rand = utils.seededRandom(dayId * 10000 + year.year);
-    year.photos = utils.randomSubarray(year.photos, config.onthisday_photos_per_year, rand);
-    year.preview = utils.randomChoice(year.photos, rand);
+    const picks = new Set(utils.randomSubarray(year.photos, config.onthisday_photos_per_year, rand));
+    year.photos = year.photos.filter((p) => picks.has(p)); // keep date order
+    year.preview = year.photos[0];
     year.url = utils.getPreviewUrl({
       photo: year.preview,
       msize: 512,

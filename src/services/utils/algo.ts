@@ -55,11 +55,6 @@ export function roundHalf(num: number) {
   return Math.round(num * 2) / 2;
 }
 
-/** Choose a random element from an array */
-export function randomChoice<T>(arr: T[], rand = Math.random): T {
-  return arr[Math.floor(rand() * arr.length)];
-}
-
 /** Deterministic PRNG (mulberry32) returning numbers in [0, 1) */
 export function seededRandom(seed: number): () => number {
   return () => {
