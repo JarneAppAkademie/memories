@@ -1,6 +1,7 @@
 import { emit, subscribe, unsubscribe } from '@nextcloud/event-bus';
+import { onBeforeUnmount, onMounted } from 'vue';
 import type { FragmentName, Fragment } from './fragment';
-import type { IConfig, IPhoto } from '@typings';
+import type { IPhoto } from '@typings';
 
 export type BusEvent = {
   /** Open/close the navigation drawer */
@@ -18,14 +19,6 @@ export type BusEvent = {
   'memories:sidebar:opened': null;
   /** Final event after sidebar is closed */
   'memories:sidebar:closed': null;
-
-  /** Window was resized */
-  'memories:window:resize': null;
-  /** User configuration was changed */
-  'memories:user-config-changed': {
-    setting: keyof IConfig;
-    value: IConfig[keyof IConfig];
-  } | null;
 
   /**
    * Remove these photos from the timeline.
@@ -96,3 +89,15 @@ export const bus = {
     unsubscribe(name, callback);
   },
 };
+
+/**
+ * Subscribe to an event for the lifetime of the calling component.
+ * Listens on mount and unsubscribes automatically on unmount.
+ *
+ * @param name Name of event
+ * @param callback Callback to be called when the event is emitted
+ */
+export function useBus<T extends keyof BusEvent>(name: T, callback: (data: BusEvent[T]) => void): void {
+  onMounted(() => bus.on(name, callback));
+  onBeforeUnmount(() => bus.off(name, callback));
+}

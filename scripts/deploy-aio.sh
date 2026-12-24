@@ -39,11 +39,13 @@ docker run --rm --init --name memories-build-go -v "$SRC/go-vod":/src -v "$TMP":
 
 # exiftool must match BinExt::EXIFTOOL_VER; the installed app's bin-ext may use another layout
 EXIFTOOL_VER=$(grep -o "EXIFTOOL_VER = '[^']*" "$SRC/lib/Service/BinExt.php" | cut -d"'" -f2)
-if [ "$(cat "$SRC/bin-ext/.exiftool-ver" 2>/dev/null)" != "$EXIFTOOL_VER" ]; then
+# The checksum catches changed file names at the same version
+BIN_EXT="$EXIFTOOL_VER $(cksum < "$SRC/scripts/get-bin-ext.sh")"
+if [ "$(cat "$SRC/bin-ext/.exiftool-ver" 2>/dev/null)" != "$BIN_EXT" ]; then
     echo "==> Fetching exiftool $EXIFTOOL_VER"
     docker run --rm --init --name memories-bin-ext -v "$SRC":/app -w /app -u "$OWNER" php:8-cli-alpine \
         sh scripts/get-bin-ext.sh
-    echo "$EXIFTOOL_VER" > "$SRC/bin-ext/.exiftool-ver"
+    echo "$BIN_EXT" > "$SRC/bin-ext/.exiftool-ver"
     chown "$OWNER" "$SRC/bin-ext/.exiftool-ver"
 fi
 
@@ -68,7 +70,7 @@ docker exec "$NC" rm -rf "$STAGE.old"
 docker exec "$NC" find /tmp -maxdepth 1 -type f -name 'go-vod-*' -delete
 docker exec "$NC" pkill -f go-vod- || true
 # Drop cached exiftool copies and the saved path; repair re-detects the bundled binary
-docker exec "$NC" find /tmp -maxdepth 1 -name 'exiftool-*' -exec rm -rf {} +
+docker exec "$NC" find /tmp -maxdepth 1 \( -name 'eperl-*' -o -name 'exiftool-*' \) -exec rm -rf {} +
 occ config:system:delete memories.exiftool
 occ config:system:delete memories.exiftool_no_local
 trap 'rm -rf "$TMP"' EXIT

@@ -23,9 +23,13 @@ declare(strict_types=1);
 
 namespace OCA\Memories\Controller;
 
+use OCA\Memories\AppInfo\Application;
+use OCA\Memories\Db\FsManager;
 use OCA\Memories\Exceptions;
 use OCA\Memories\Service\ResumableZip;
+use OCA\Memories\Service\ServiceManager;
 use OCA\Memories\Util;
+use OCP\AppFramework\ApiController;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
@@ -33,12 +37,32 @@ use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\Files\File;
 use OCP\ICache;
+use OCP\ICacheFactory;
+use OCP\IRequest;
+use OCP\ISession;
 use OCP\ITempManager;
+use OCP\IUserSession;
 use OCP\Security\ISecureRandom;
+use Psr\Log\LoggerInterface;
 
-final class DownloadController extends GenericApiController
+final class DownloadController extends ApiController
 {
     private const HANDLE_TTL = 24 * 60 * 60;
+
+    public function __construct(
+        IRequest $request,
+        protected FsManager $fs,
+        protected ICacheFactory $cacheFactory,
+        protected ISecureRandom $secureRandom,
+        protected ITempManager $tempManager,
+        protected ServiceManager $serviceManager,
+        protected ISession $session,
+        protected IUserSession $userSession,
+        protected LoggerInterface $logger,
+        protected Util $util,
+    ) {
+        parent::__construct(Application::APPNAME, $request);
+    }
 
     /**
      * Request to download one or more files.
@@ -49,7 +73,7 @@ final class DownloadController extends GenericApiController
     #[PublicPage]
     public function request(array $files): Http\Response
     {
-        return Util::guardEx(function () use ($files) {
+        return $this->util->guardEx(function () use ($files) {
             $handle = $this->createHandle('memories', $files);
 
             return new JSONResponse(['handle' => $handle]);
@@ -84,7 +108,7 @@ final class DownloadController extends GenericApiController
     #[PublicPage]
     public function file(string $handle): Http\Response
     {
-        return Util::guardEx(function () use ($handle) {
+        return $this->util->guardEx(function () use ($handle) {
             // Keep the handle until it expires, resuming a download needs it
             $info = $this->getCache()->get($handle);
             if (null === $info) {
@@ -109,7 +133,7 @@ final class DownloadController extends GenericApiController
 
             // Download single file
             if (1 === \count($fileIds)) {
-                return $this->one($fileIds[0], false);
+                return $this->one($fileIds[0], true);
             }
 
             // Download multiple files
@@ -117,18 +141,35 @@ final class DownloadController extends GenericApiController
         });
     }
 
+    /**
+     * Download a single file using a file ID.
+     *
+     * @param int  $fileid     File ID
+     * @param bool $attachment Force attachment disposition instead of inline
+     */
     #[NoAdminRequired]
     #[NoCSRFRequired]
     #[PublicPage]
-    public function one(int $fileid, bool $inline = true): Http\Response
-    {
-        return Util::guardExDirect(function (Http\IOutput $out) use ($fileid, $inline) {
-            $file = $this->fs->getUserFile($fileid);
+    public function one(
+        int $fileid,
+        bool $attachment = false,
+    ): Http\Response {
+        return $this->util->guardExDirect(function (Http\IOutput $out) use ($fileid, $attachment): void {
+            /** @var \OCP\Files\File $file */
+            if ($token = $this->request->getHeader(ServiceManager::SERVICE_TOKEN_HEADER)) {
+                $file = $this->serviceManager->getServiceTokenFile($token, $fileid);
+            } else {
+                $file = $this->fs->getUserFile($fileid);
 
-            // Check if we're allowed to download the file
-            if (!$this->fs->canDownload($file)) {
-                throw new \Exception("Download forbidden: {$file->getName()}");
+                // Check if we're allowed to download the file
+                if (!$this->fs->canDownload($file)) {
+                    throw new \Exception("Download forbidden: {$file->getName()}");
+                }
             }
+
+            // Release the PHP session lock BEFORE streaming.
+            // Prevents a deadlock on simultaneous connections.
+            $this->closeSession();
 
             // Get file reading parameters
             $size = (int) $file->getSize();
@@ -144,8 +185,9 @@ final class DownloadController extends GenericApiController
 
             // Set headers
             $out->setHeader('Content-Type: '.$mimeType);
+            $out->setHeader('X-Content-Type-Options: nosniff');
 
-            // Range-seeking media players need a validator and permission to cache
+            // Range-seeking clients need a validator
             if ($etag) {
                 $out->setHeader('ETag: "'.$etag.'"');
             }
@@ -156,16 +198,15 @@ final class DownloadController extends GenericApiController
 
             // Play media inline for in-browser playback; force a download for everything else
             $filename = str_replace('"', '\"', $file->getName());
-            $disposition = $isMedia && $inline ? 'inline' : 'attachment';
+            $disposition = !$attachment && $isMedia ? 'inline' : 'attachment';
             $out->setHeader("Content-Disposition: {$disposition}; filename=\"{$filename}\"");
-
-            // Prevent output from being buffered
-            $out->setHeader('X-Accel-Buffering: no');
 
             // Quit if HEAD request or empty file
             if ('HEAD' === $this->request->getMethod() || 0 === $size) {
                 return;
             }
+
+            $this->prepareStreaming($out);
 
             // Open file to send
             $res = $file->fopen('rb');
@@ -173,54 +214,31 @@ final class DownloadController extends GenericApiController
                 throw new \Exception('Failed to open file on disk');
             }
 
-            // Seek to start if not zero
-            if ($seekStart > 0) {
-                fseek($res, $seekStart);
-            }
-
-            // Handle aborts manually
-            ignore_user_abort(true);
-
-            // Send 1MB at a time
-            // But send 256KB initially in case loading metadata only
-            $chunkRead = 0;
-
-            // Start output buffering
-            ob_start();
-
-            // Disable time limit
-            @set_time_limit(0);
-
-            while (!feof($res) && $seekStart <= $seekEnd) {
-                $lenLeft = $seekEnd - $seekStart + 1;
-                $buffer = fread($res, min(1024 * 1024, $lenLeft));
-                if (false === $buffer) {
-                    break;
+            try {
+                // Seek to start if not zero
+                if ($seekStart > 0 && 0 !== fseek($res, $seekStart)) {
+                    throw new \Exception('Failed to seek file');
                 }
-                $seekStart += \strlen($buffer);
-                $chunkRead += \strlen($buffer);
 
-                // Send buffer
-                $out->setOutput($buffer);
-
-                // Flush output if chunk is large enough
-                if ($chunkRead > 1024 * 512) {
-                    // Check if client disconnected
-                    if (CONNECTION_NORMAL !== connection_status() || connection_aborted()) {
+                while (!feof($res) && $seekStart <= $seekEnd) {
+                    $lenLeft = $seekEnd - $seekStart + 1;
+                    $buffer = fread($res, min(512 * 1024, $lenLeft));
+                    if (false === $buffer || '' === $buffer) {
                         break;
                     }
+                    $seekStart += \strlen($buffer);
 
-                    // Flush output
-                    ob_flush();
-                    $chunkRead = 0;
+                    // Send buffer
+                    $out->setOutput($buffer);
+                    flush();
+
+                    if (connection_aborted()) {
+                        break;
+                    }
                 }
+            } finally {
+                fclose($res);
             }
-
-            // Flush remaining output
-            ob_end_flush();
-
-            // Close file
-            fclose($res);
         });
     }
 
@@ -249,12 +267,6 @@ final class DownloadController extends GenericApiController
         return $start <= $end && $start < $size ? [$start, min($end, $size - 1)] : null;
     }
 
-    /** Cache for download handles. */
-    private function getCache(): ICache
-    {
-        return $this->cacheFactory->createDistributed('memories:downloads');
-    }
-
     /**
      * Send the headers for the requested range of the content.
      *
@@ -274,6 +286,7 @@ final class DownloadController extends GenericApiController
 
         $range = self::parseRange($header, $size);
         if (null === $range) {
+            $out->setHttpResponseCode(416);
             $out->setHeader('HTTP/1.1 416 Range Not Satisfiable');
             $out->setHeader("Content-Range: bytes */{$size}");
             $out->setHeader('Content-Length: 0');
@@ -288,6 +301,7 @@ final class DownloadController extends GenericApiController
         }
 
         [$start, $end] = $range;
+        $out->setHttpResponseCode(206); // see Util::guardExDirect
         $out->setHeader('HTTP/1.1 206 Partial Content');
         $out->setHeader("Content-Range: bytes {$start}-{$end}/{$size}");
         $out->setHeader('Content-Length: '.(string) ($end - $start + 1));
@@ -303,12 +317,10 @@ final class DownloadController extends GenericApiController
      */
     private function multiple(string $name, array $fileIds): Http\Response
     {
-        return Util::guardExDirect(function (Http\IOutput $out) use ($name, $fileIds) {
-            // Disable time limit
-            @set_time_limit(0);
-
-            // Ensure we can abort the request if user stops it
-            ignore_user_abort(true);
+        return $this->util->guardExDirect(function (Http\IOutput $out) use ($name, $fileIds): void {
+            // Release the PHP session lock BEFORE streaming.
+            // Prevents a deadlock on simultaneous connections.
+            $this->closeSession();
 
             [$entries, $sources] = $this->getZipEntries($fileIds);
             $zip = new ResumableZip($entries, $this->getCache());
@@ -324,25 +336,18 @@ final class DownloadController extends GenericApiController
             $out->setHeader("Content-Disposition: attachment; filename*=UTF-8''{$filename}; filename=\"{$filename}\"");
             $out->setHeader("ETag: \"{$etag}\"");
             $out->setHeader('Cache-Control: private, no-cache');
-            $out->setHeader('X-Accel-Buffering: no');
 
             // Quit if HEAD request
             if ('HEAD' === $this->request->getMethod()) {
                 return;
             }
 
-            // Compression or buffering would break the content length or memory limit
-            @ini_set('zlib.output_compression', 'Off');
-            while (@ob_end_clean()) {
-            }
-
-            /** @var ITempManager for clearing temp files */
-            $tempManager = \OC::$server->get(ITempManager::class);
+            $this->prepareStreaming($out);
 
             $current = 0;
-            $open = static function (int $i) use ($sources, $tempManager, &$current) {
+            $open = function (int $i) use ($sources, &$current) {
                 $current = $i;
-                $tempManager->clean();
+                $this->tempManager->clean();
 
                 $source = $sources[$i];
                 if ($source instanceof File) {
@@ -359,6 +364,7 @@ final class DownloadController extends GenericApiController
             try {
                 foreach ($zip->stream($range[0], $range[1], $open) as $data) {
                     $out->setOutput($data);
+                    flush();
                     if (connection_aborted()) {
                         break;
                     }
@@ -369,7 +375,7 @@ final class DownloadController extends GenericApiController
                 $this->getCache()->set("failed-{$entries[$current]['key']}", $e->getMessage(), 60 * 60);
                 $this->logger->error("Zip download failed at {$entries[$current]['name']}: {$e->getMessage()}", ['exception' => $e]);
             } finally {
-                $tempManager->clean();
+                $this->tempManager->clean();
             }
         });
     }
@@ -443,5 +449,36 @@ final class DownloadController extends GenericApiController
         $used[mb_strtolower($unique)] = true;
 
         return $unique;
+    }
+
+    private function closeSession(): void
+    {
+        try {
+            $this->session->close();
+        } catch (\Throwable) {
+            // best effort; streaming must not fail on this
+        }
+    }
+
+    private function prepareStreaming(Http\IOutput $out): void
+    {
+        // Do not die silently without cleanup, but poll for client.
+        ignore_user_abort(true);
+        @set_time_limit(0);
+        @ini_set('zlib.output_compression', '0');
+
+        // Prevent output from being buffered, so flush() reaches the client.
+        $out->setHeader('X-Accel-Buffering: no');
+        while (ob_get_level() > 0) {
+            if (!@ob_end_clean()) {
+                break;
+            }
+        }
+    }
+
+    /** Cache for download handles. */
+    private function getCache(): ICache
+    {
+        return $this->cacheFactory->createDistributed('memories:downloads');
     }
 }

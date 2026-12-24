@@ -17,6 +17,12 @@ export function dateToDayId(date: Date) {
   return Math.floor(date.getTime() / (86400 * 1000));
 }
 
+/** Day ID of the first day of the month containing dayId (UTC) */
+export function dayIdToMonthId(dayId: number) {
+  const date = dayIdToDate(dayId);
+  return Math.floor(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1) / 86400000);
+}
+
 /** Get month name from number */
 export function getShortDateStr(date: Date): string {
   const dayId = dateToDayId(date);
@@ -101,7 +107,7 @@ export function getFromNowStr(date: Date, opts?: { padding?: number }) {
   const text =
     DateTime.fromJSDate(date).toRelative({
       locale: getCanonicalLocale(),
-      padding: (opts?.padding ?? 0) * 24 * 60 * 60 * 1000, // 10 days
+      padding: (opts?.padding ?? 0) * 24 * 60 * 60 * 1000, // days to ms
     }) ?? 'Unknown';
 
   // Title case

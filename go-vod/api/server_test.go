@@ -6,11 +6,12 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pulsejet/memories/go-vod/config"
+	"github.com/pulsejet/memories/go-vod/core"
 	"github.com/stretchr/testify/require"
 )
 
@@ -32,8 +33,66 @@ func postVod(s *Server, body string) *httptest.ResponseRecorder {
 	return w
 }
 
+func newTestParams(client, fileURL string, qf int) core.ManagerParams {
+	return core.ManagerParams{
+		StreamID: client,
+		URL:      fileURL,
+		TConfig:  config.TCfg{ChunkSize: 3, QF: qf},
+	}
+}
+
 func TestHealth(t *testing.T) {
-	s := testServer(t, nil)
+	var gotMethod, gotPath string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath = r.Method, r.URL.Path
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	getHealth := func(s *Server) (int, string, int64) {
+		r := httptest.NewRequest("GET", "/health", nil)
+		w := httptest.NewRecorder()
+		s.routes().ServeHTTP(w, r)
+		var body struct {
+			Status    string `json:"status"`
+			Version   string `json:"version"`
+			LatencyMs int64  `json:"latencyMs"`
+		}
+		require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
+		require.Equal(t, "test", body.Version)
+		require.GreaterOrEqual(t, body.LatencyMs, int64(0))
+		require.Contains(t, w.Body.String(), "latencyMs")
+		return w.Code, body.Status, body.LatencyMs
+	}
+
+	s := testServer(t, func(c *config.Config) {
+		c.NextcloudURL = upstream.URL
+	})
+	code, status, latency := getHealth(s)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "healthy", status)
+	require.Equal(t, "GET", gotMethod)
+	require.Equal(t, "/index.php/apps/memories/api/describe", gotPath)
+	_ = latency
+
+	// Unreachable upstream fails the health check.
+	s.cfg.NextcloudURL = "http://127.0.0.1:1"
+	code, status, _ = getHealth(s)
+	require.Equal(t, http.StatusInternalServerError, code)
+	require.NotEqual(t, "healthy", status)
+	require.NotEmpty(t, status)
+}
+
+func TestHealthDescribeLatency(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(60 * time.Millisecond)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	s := testServer(t, func(c *config.Config) {
+		c.NextcloudURL = upstream.URL
+	})
 
 	r := httptest.NewRequest("GET", "/health", nil)
 	w := httptest.NewRecorder()
@@ -41,32 +100,44 @@ func TestHealth(t *testing.T) {
 	require.Equal(t, http.StatusOK, w.Code)
 
 	var body struct {
-		Status  string `json:"status"`
-		Version string `json:"version"`
+		Status    string `json:"status"`
+		Version   string `json:"version"`
+		LatencyMs int64  `json:"latencyMs"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	require.Equal(t, "ok", body.Status)
-	require.Equal(t, "test", body.Version)
+	require.Equal(t, "healthy", body.Status)
+	require.GreaterOrEqual(t, body.LatencyMs, int64(50))
 }
 
 func TestVodBadRequests(t *testing.T) {
-	s := testServer(t, func(c *config.Config) { c.Configured = true })
+	s := testServer(t, nil)
 
 	w := postVod(s, "nope")
 	require.Equal(t, http.StatusBadRequest, w.Code)
 
-	// Missing required fields (fileid/etag are optional).
+	// Missing required fields (etag is optional).
 	for _, body := range []string{
 		`{}`,
-		`{"client":"","path":"/x","profile":"test"}`,
-		`{"client":"c","path":"","profile":"test"}`,
-		`{"client":"c","path":"/x","profile":""}`,
+		`{"client":"","fileid":7,"profile":"test"}`,
+		`{"client":"c","profile":"test"}`,
+		`{"client":"c","fileid":0,"profile":"test"}`,
+		`{"client":"c","fileid":7,"profile":""}`,
 	} {
 		w := postVod(s, body)
 		require.Equal(t, http.StatusBadRequest, w.Code, body)
 	}
 
-	w = postVod(s, `{"client":"c","path":"/x","profile":"bogus"}`)
+	for _, body := range []string{
+		`{"client":"c","fileid":7,"profile":"index.m3u8","config":{"chunkSize":0}}`,
+		`{"client":"c","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3,"vaapi":true,"nvenc":true,"nvencScale":"cuda"}}`,
+		`{"client":"c","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3,"nvenc":true}}`,
+		`{"client":"c","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3,"nvenc":true,"nvencScale":"vulkan"}}`,
+	} {
+		w := postVod(s, body)
+		require.Equal(t, http.StatusBadRequest, w.Code, body)
+	}
+
+	w = postVod(s, `{"client":"c","fileid":7,"profile":"bogus","config":{"chunkSize":3}}`)
 	require.Equal(t, http.StatusNotFound, w.Code)
 
 	// GET is gone entirely.
@@ -76,31 +147,34 @@ func TestVodBadRequests(t *testing.T) {
 	require.Equal(t, http.StatusMethodNotAllowed, w.Code)
 }
 
-func TestVodUnconfigured(t *testing.T) {
-	s := testServer(t, nil)
-	w := postVod(s, `{"client":"c","path":"/x","profile":"index.m3u8"}`)
-	require.Equal(t, http.StatusServiceUnavailable, w.Code)
-}
+func TestHealthDescribeError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer upstream.Close()
 
-func TestVodTestProfile(t *testing.T) {
-	s := testServer(t, nil)
+	s := testServer(t, func(c *config.Config) {
+		c.NextcloudURL = upstream.URL
+	})
 
-	path := filepath.Join(t.TempDir(), "f.mp4")
-	require.NoError(t, os.WriteFile(path, []byte("12345"), 0644))
-
-	w := postVod(s, `{"client":"test","fileid":7,"etag":"e","path":`+strconv.Quote(path)+`,"profile":"test"}`)
-	require.Equal(t, http.StatusOK, w.Code)
+	r := httptest.NewRequest("GET", "/health", nil)
+	w := httptest.NewRecorder()
+	s.routes().ServeHTTP(w, r)
+	require.Equal(t, http.StatusInternalServerError, w.Code)
 
 	var body struct {
-		Version string `json:"version"`
-		Size    int    `json:"size"`
+		Status    string `json:"status"`
+		Version   string `json:"version"`
+		LatencyMs int64  `json:"latencyMs"`
 	}
 	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
 	require.Equal(t, "test", body.Version)
-	require.Equal(t, 5, body.Size)
+	require.NotEqual(t, "healthy", body.Status)
+	require.Contains(t, body.Status, "500")
+	require.GreaterOrEqual(t, body.LatencyMs, int64(0))
 }
 
-func TestVodStoryboardNoFileID(t *testing.T) {
+func TestVodRequiresFileID(t *testing.T) {
 	dir := t.TempDir()
 	out := filepath.Join(dir, "out.json")
 	require.NoError(t, os.WriteFile(out, []byte(
@@ -110,92 +184,125 @@ func TestVodStoryboardNoFileID(t *testing.T) {
 	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\ncat "+out+"\n"), 0755))
 
 	s := testServer(t, func(c *config.Config) {
-		c.Configured = true
 		c.FFprobe = bin
 	})
 
-	// No fileid means no cache dir, so no storyboard.
-	for _, leaf := range []string{"storyboard.vtt", "storyboard-0.jpg", "storyboard-x.jpg"} {
-		w := postVod(s, `{"client":"s","path":"/input.mp4","profile":"`+leaf+`"}`)
-		require.Equal(t, http.StatusNotFound, w.Code, leaf)
+	// Without a fileid there is no URL to stream and no cache dir.
+	for _, leaf := range []string{"storyboard.vtt", "storyboard-0.jpg", "index.m3u8"} {
+		w := postVod(s, `{"client":"s","profile":"`+leaf+`","config":{"chunkSize":3}}`)
+		require.Equal(t, http.StatusBadRequest, w.Code, leaf)
 	}
 }
 
-func TestConfigReload(t *testing.T) {
-	s := testServer(t, func(c *config.Config) { c.Configured = true })
+func TestVodCodecsQueryParam(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out.json")
+	require.NoError(t, os.WriteFile(out, []byte(
+		`{"streams":[{"codec_type":"video","codec_name":"hevc","width":1280,"height":720,"avg_frame_rate":"30/1","duration":"12","bit_rate":"1000000"}],"format":{}}`,
+	), 0644))
+	bin := filepath.Join(dir, "ffprobe")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\ncat "+out+"\n"), 0755))
 
-	r := httptest.NewRequest("POST", "/config", strings.NewReader(`{"chunkSize":7,"qf":24}`))
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
-	require.Equal(t, http.StatusOK, w.Code)
-	require.Equal(t, 7, s.cfg.ChunkSize)
-	require.True(t, s.cfg.Configured)
-
-	before := s.cfg.ChunkSize
-	r = httptest.NewRequest("POST", "/config", strings.NewReader(`{"chunkSize":0}`))
-	w = httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
-	require.Equal(t, http.StatusInternalServerError, w.Code)
-	require.Equal(t, before, s.cfg.ChunkSize)
-}
-
-func TestConfigReloadIgnoresPostedCacheDirWhenEnvSet(t *testing.T) {
-	t.Setenv("CACHE_DIR", "/from-env")
 	s := testServer(t, func(c *config.Config) {
-		c.Configured = true
-		c.CacheDir = "/from-env"
+		c.FFprobe = bin
 	})
 
-	r := httptest.NewRequest("POST", "/config", strings.NewReader(`{"chunkSize":7,"cacheDir":"/from-php"}`))
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
+	// Without playable codecs an HEVC source only offers a transcode.
+	w := postVod(s, `{"client":"s1","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3}}`)
 	require.Equal(t, http.StatusOK, w.Code)
-	require.Equal(t, 7, s.cfg.ChunkSize)
-	require.Equal(t, "/from-env", s.cfg.CacheDir)
+	require.Contains(t, w.Body.String(), "max.m3u8")
+	require.NotContains(t, w.Body.String(), "direct.m3u8")
+
+	w = postVod(s, `{"client":"s2","fileid":7,"profile":"index.m3u8","query":{"token":"abc","codecs":"h264,hevc"},"config":{"chunkSize":3}}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Contains(t, w.Body.String(), "direct.m3u8")
+	require.NotContains(t, w.Body.String(), "max.m3u8")
+	require.Contains(t, w.Body.String(), "direct.m3u8?token=abc")
+	require.NotContains(t, w.Body.String(), "codecs=")
 }
 
-func TestCreateTempLimit(t *testing.T) {
-	s := testServer(t, nil)
-	s.cfg.MaxUploadSize = 1024
+func TestVodLivephotoFullVideo(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.ServeContent(w, r, "live.mp4", time.Now(), strings.NewReader("live-video-bytes"))
+	}))
+	defer upstream.Close()
 
-	r := httptest.NewRequest("POST", "/create", strings.NewReader(strings.Repeat("x", 2048)))
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
-	require.Equal(t, http.StatusRequestEntityTooLarge, w.Code)
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out.json")
+	require.NoError(t, os.WriteFile(out, []byte(
+		`{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720,"avg_frame_rate":"30/1","duration":"12","bit_rate":"1000000"}],"format":{}}`,
+	), 0644))
+	bin := filepath.Join(dir, "ffprobe")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\ncat "+out+"\n"), 0755))
+
+	s := testServer(t, func(c *config.Config) {
+		c.FFprobe = bin
+		c.NextcloudURL = upstream.URL
+	})
+
+	// A temp-file live part is served directly from disk,
+	// never a redirect back to PHP.
+	w := postVod(s, `{"client":"live","fileid":7,"serviceToken":"tok-1","profile":"livephoto.mp4","query":{"codecs":"h264","liveid":"self__trailer"},"config":{"chunkSize":3}}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	require.Empty(t, w.Header().Get(core.StreamOriginalHeader))
+	require.Equal(t, "live-video-bytes", w.Body.String())
 }
 
-func TestCreateTemp(t *testing.T) {
-	s := testServer(t, nil)
+func TestVodQueryEncode(t *testing.T) {
+	require.Equal(t, "", VodQuery{}.Encode())
+	require.Equal(t, "?token=abc", VodQuery{Token: "abc", Codecs: "h264,hevc"}.Encode())
+	require.Equal(t, "?albums=xyz&token=abc", VodQuery{Albums: "xyz", Token: "abc", Codecs: "h264"}.Encode())
+}
 
-	r := httptest.NewRequest("POST", "/create", strings.NewReader("hello"))
-	w := httptest.NewRecorder()
-	s.routes().ServeHTTP(w, r)
+func TestNullQueryValues(t *testing.T) {
+	var req VodRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"client":"c","fileid":7,"profile":"test","query":{"albums":null,"token":"abc","codecs":null},"config":{"chunkSize":3}}`), &req))
+	require.Equal(t, "", req.Query.Albums)
+	require.Equal(t, "abc", req.Query.Token)
+	require.Equal(t, "?token=abc", req.Query.Encode())
+}
+
+func TestVodReusesManagerOnConfigChange(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "out.json")
+	require.NoError(t, os.WriteFile(out, []byte(
+		`{"streams":[{"codec_type":"video","codec_name":"h264","width":1280,"height":720,"avg_frame_rate":"30/1","duration":"12","bit_rate":"1000000"}],"format":{}}`,
+	), 0644))
+	bin := filepath.Join(dir, "ffprobe")
+	require.NoError(t, os.WriteFile(bin, []byte("#!/bin/sh\ncat "+out+"\n"), 0755))
+
+	s := testServer(t, func(c *config.Config) {
+		c.FFprobe = bin
+		c.NextcloudURL = "http://localhost"
+	})
+	fileURL := s.cfg.FileURL(7)
+
+	w := postVod(s, `{"client":"cfg","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3,"qf":24}}`)
 	require.Equal(t, http.StatusOK, w.Code)
-
-	var body struct {
-		Path string `json:"path"`
-	}
-	require.NoError(t, json.Unmarshal(w.Body.Bytes(), &body))
-	require.Contains(t, body.Path, "govod-temp-")
-	content, err := os.ReadFile(body.Path)
+	m1, err := s.reg.GetOrCreate(newTestParams("cfg", fileURL, 24))
 	require.NoError(t, err)
-	require.Equal(t, "hello", string(content))
+
+	w = postVod(s, `{"client":"cfg","fileid":7,"profile":"index.m3u8","config":{"chunkSize":3,"qf":30}}`)
+	require.Equal(t, http.StatusOK, w.Code)
+	m2, err := s.reg.GetOrCreate(newTestParams("cfg", fileURL, 30))
+	require.NoError(t, err)
+	require.Same(t, m1, m2)
 }
 
 func TestVersionGuard(t *testing.T) {
 	s := testServer(t, func(c *config.Config) { c.VersionMonitor = true })
 	go func() { <-s.idle }()
 
-	r := httptest.NewRequest("POST", "/vod", strings.NewReader(`{"client":"c","path":"/x","profile":"test"}`))
+	r := httptest.NewRequest("POST", "/vod", strings.NewReader(`{"client":"c","fileid":7,"profile":"test","config":{"chunkSize":3}}`))
 	r.Header.Set("X-Go-Vod-Version", "wrong")
 	w := httptest.NewRecorder()
 	s.routes().ServeHTTP(w, r)
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 	require.Equal(t, 12, s.exitCode)
 
-	r = httptest.NewRequest("POST", "/vod", strings.NewReader(`{"client":"c","path":"/x","profile":"test"}`))
+	r = httptest.NewRequest("POST", "/vod", strings.NewReader(`{"client":"c","fileid":7,"profile":"test","config":{"chunkSize":3}}`))
 	r.Header.Set("X-Go-Vod-Version", "test")
 	w = httptest.NewRecorder()
 	s.routes().ServeHTTP(w, r)
-	require.Equal(t, http.StatusOK, w.Code)
+	require.Equal(t, http.StatusNotFound, w.Code)
 }

@@ -28,10 +28,13 @@
                 v-for="(cue, i) of cues"
                 :key="i"
                 class="cue"
-                :style="{ left: `${cue.start * pxPerSec}px`, width: `${(cue.end - cue.start) * pxPerSec}px` }"
+                :style="{
+                  left: `${cue.startTime * pxPerSec}px`,
+                  width: `${(cue.endTime - cue.startTime) * pxPerSec}px`,
+                }"
               >
                 <div
-                  v-for="j of Math.ceil(((cue.end - cue.start) * pxPerSec) / (cue.w * thumbScale(cue)))"
+                  v-for="j of Math.ceil(((cue.endTime - cue.startTime) * pxPerSec) / (cue.w * thumbScale(cue)))"
                   :key="j"
                   class="thumb"
                   :style="{ width: `${cue.w * thumbScale(cue)}px` }"
@@ -41,7 +44,7 @@
                     :style="{
                       width: `${cue.w}px`,
                       height: `${cue.h}px`,
-                      backgroundImage: `url(${cue.url})`,
+                      backgroundImage: `url('${cue.url}')`,
                       backgroundPosition: `-${cue.x}px -${cue.y}px`,
                       transform: `scale(${thumbScale(cue)})`,
                     }"
@@ -63,17 +66,22 @@
   </div>
 </template>
 
-<script lang="ts">
-import { defineComponent, type PropType } from 'vue';
+<script setup lang="ts">
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue';
+import { useRoute } from 'vue-router';
 
 import NcButton from '@nextcloud/vue/components/NcButton';
 import axios from '@nextcloud/axios';
-import { showError, showSuccess } from '@nextcloud/dialogs';
 
 import { API } from '@services/API';
+import { routeIs } from '@services/router';
+import { config } from '@services/user-config';
+import { t } from '@services/l10n';
+import { showError, showSuccess } from '@services/utils/dialog';
+import { isAbortError, useAbort } from '@services/utils/abort-vue';
+import { RenewingTimeout } from '@services/utils/renewing-timeout';
 import * as dav from '@services/dav';
-import * as utils from '@services/utils';
-import staticConfig from '@services/static-config';
+import * as utils from '@services/utils/common';
 
 import type { IPhoto } from '@typings';
 import type { MediaPlayerElement } from 'vidstack/elements';
@@ -82,256 +90,250 @@ import CloseIcon from 'vue-material-design-icons/Close.vue';
 import ChevronLeftIcon from 'vue-material-design-icons/ChevronLeft.vue';
 import ChevronRightIcon from 'vue-material-design-icons/ChevronRight.vue';
 
-type Cue = { start: number; end: number; url: string; x: number; y: number; w: number; h: number };
+type Cue = { startTime: number; endTime: number; url: string; x: number; y: number; w: number; h: number };
 
 const STRIP_HEIGHT = 48;
 const DEFAULT_FPS = 30;
+const SEEK_TIMEOUT_MS = 2000;
 
-export default defineComponent({
-  name: 'FrameCapture',
-  components: {
-    NcButton,
-    CloseIcon,
-    ChevronLeftIcon,
-    ChevronRightIcon,
-  },
+const props = defineProps<{
+  photo: IPhoto;
+  player: MediaPlayerElement;
+}>();
 
-  props: {
-    photo: {
-      type: Object as PropType<IPhoto>,
-      required: true,
-    },
-    player: {
-      type: Object as PropType<MediaPlayerElement>,
-      required: true,
-    },
-  },
+const emit = defineEmits<{
+  close: [];
+}>();
 
-  emits: {
-    close: () => true,
-  },
+const route = useRoute();
+const abort = useAbort();
+const strip = useTemplateRef<HTMLDivElement>('strip');
 
-  data: () => ({
-    time: 0,
-    duration: 0,
-    /** Media time of the frame on screen, if the browser reports it */
-    frameTime: null as number | null,
-    stripWidth: 0,
-    cues: [] as Cue[],
-    saving: false,
-    seeking: false,
-    pendingSeek: null as number | null,
-    frameCallback: 0,
-  }),
+const time = ref(0);
+const duration = ref(0);
+const stripWidth = ref(0);
+const cues = ref<Cue[]>([]);
+const saving = ref(false);
 
-  computed: {
-    fps(): number {
-      return this.photo.imageInfo?.exif?.FrameRate || DEFAULT_FPS;
-    },
+/** Media time of the frame on screen, if the browser reports it */
+let frameTime: number | null = null;
+let frameCallback = 0;
 
-    /** Long videos follow the storyboard density, short ones span two strip widths */
-    pxPerSec(): number {
-      const cue = this.cues[0];
-      const sb = cue ? (cue.w * this.thumbScale(cue)) / (cue.end - cue.start) : 0;
-      return Math.max(sb, (2 * this.stripWidth) / (this.duration || 1));
-    },
+let seeking = false;
+let pendingSeek: number | null = null;
+/** Reopens the seek gate if the player never reports the seek as done */
+const seekTimer = new RenewingTimeout();
 
-    timeStr(): string {
-      const ms = Math.round(this.time * 1000);
-      const min = Math.floor(ms / 60000);
-      const sec = String(Math.floor((ms % 60000) / 1000)).padStart(2, '0');
-      return `${min}:${sec}.${String(ms % 1000).padStart(3, '0')}`;
-    },
-  },
-
-  mounted() {
-    void this.player.pause()?.catch(() => undefined);
-    this.time = this.player.currentTime;
-    this.duration = this.player.duration || 0;
-    this.stripWidth = this.refs().strip?.clientWidth ?? 0;
-    this.$nextTick(() => this.scrollToTime());
-
-    this.player.addEventListener('seeked', this.onSeeked);
-    this.player.addEventListener('duration-change', this.onDurationChange);
-    window.addEventListener('keydown', this.onKeydown, true);
-    window.addEventListener('resize', this.onResize);
-    this.watchFrames();
-    this.loadStoryboard();
-
-    utils.fragment.push(utils.fragment.types.editor);
-    utils.bus.on('memories:fragment:pop:editor', this.close);
-  },
-
-  beforeUnmount() {
-    this.player.removeEventListener('seeked', this.onSeeked);
-    this.player.removeEventListener('duration-change', this.onDurationChange);
-    window.removeEventListener('keydown', this.onKeydown, true);
-    window.removeEventListener('resize', this.onResize);
-    this.getVideo()?.cancelVideoFrameCallback?.(this.frameCallback);
-
-    utils.bus.off('memories:fragment:pop:editor', this.close);
-    utils.fragment.pop(utils.fragment.types.editor);
-  },
-
-  methods: {
-    refs() {
-      return this.$refs as { strip?: HTMLDivElement };
-    },
-
-    close() {
-      this.$emit('close');
-    },
-
-    /** Provider element, which may be swapped on HLS failover */
-    getVideo(): HTMLVideoElement | null {
-      return this.player.querySelector('video');
-    },
-
-    thumbScale(cue: Cue): number {
-      return STRIP_HEIGHT / cue.h;
-    },
-
-    /** Storyboard sprites from go-vod as strip thumbnails */
-    async loadStoryboard() {
-      if (staticConfig.getSync('vod_disable')) return;
-
-      try {
-        const vtt = new URL(API.VIDEO_STORYBOARD(this.photo.fileid, 'storyboard.vtt'), window.location.href);
-        const res = await axios.get<string>(vtt.href, { responseType: 'text' });
-        const re = /([\d:.]+) --> ([\d:.]+)\n(\S+)#xywh=(\d+),(\d+),(\d+),(\d+)/g;
-        this.cues = Array.from(res.data.matchAll(re), (m) => ({
-          start: this.parseVttTime(m[1]),
-          end: this.parseVttTime(m[2]),
-          url: new URL(m[3], vtt).href,
-          x: Number(m[4]),
-          y: Number(m[5]),
-          w: Number(m[6]),
-          h: Number(m[7]),
-        }));
-        this.$nextTick(() => this.scrollToTime());
-      } catch (e) {
-        console.warn('FrameCapture: no storyboard', e);
-      }
-    },
-
-    parseVttTime(s: string): number {
-      return s.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
-    },
-
-    /** Track the media time of each presented frame */
-    watchFrames() {
-      const video = this.getVideo();
-      if (!video?.requestVideoFrameCallback) return;
-      this.frameCallback = video.requestVideoFrameCallback((_, meta) => {
-        this.frameTime = meta.mediaTime;
-        this.watchFrames();
-      });
-    },
-
-    onScroll() {
-      const strip = this.refs().strip;
-      if (!strip || !this.duration) return;
-
-      // Ignore scroll events caused by scrollToTime
-      if (Math.abs(strip.scrollLeft - this.time * this.pxPerSec) < 1) return;
-
-      this.time = Math.min(Math.max(strip.scrollLeft / this.pxPerSec, 0), this.duration);
-      this.seek(this.time);
-    },
-
-    /** Move to the middle of the adjacent frame */
-    /** Mouse wheels scroll the strip sideways */
-    onWheel(e: WheelEvent) {
-      this.refs().strip?.scrollBy({ left: e.deltaX + e.deltaY });
-    },
-
-    step(dir: number) {
-      const frame = Math.floor(this.time * this.fps) + dir;
-      this.time = Math.min(Math.max((frame + 0.5) / this.fps, 0), this.duration);
-      this.scrollToTime();
-      this.seek(this.time);
-    },
-
-    scrollToTime() {
-      const strip = this.refs().strip;
-      if (strip) strip.scrollLeft = this.time * this.pxPerSec;
-    },
-
-    /** Seek without queueing up more than one pending seek */
-    seek(time: number) {
-      this.pendingSeek = time;
-      if (!this.seeking) this.flushSeek();
-    },
-
-    flushSeek() {
-      const time = this.pendingSeek;
-      this.pendingSeek = null;
-      if (time === null) return;
-      this.seeking = true;
-      this.player.currentTime = time;
-    },
-
-    onSeeked() {
-      this.seeking = false;
-      this.flushSeek();
-    },
-
-    onDurationChange() {
-      this.duration = this.player.duration || 0;
-    },
-
-    onResize() {
-      this.stripWidth = this.refs().strip?.clientWidth ?? 0;
-      this.$nextTick(() => this.scrollToTime());
-    },
-
-    /** Keep viewer and player shortcuts (e.g. delete) away while capturing */
-    onKeydown(e: KeyboardEvent) {
-      e.stopPropagation();
-      if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-        e.preventDefault();
-        this.step(e.key === 'ArrowLeft' ? -1 : 1);
-      } else if (e.key === 'Escape') {
-        e.preventDefault();
-        this.close();
-      }
-    },
-
-    async save() {
-      if (this.saving) return;
-      this.saving = true;
-
-      // ffmpeg picks the first frame at or after the time, so aim just before the one on screen
-      const time = this.frameTime !== null ? Math.max(this.frameTime - 0.001, 0) : this.time;
-
-      try {
-        const res = await axios.post<{ fileid: number; folder: string | null }>(API.VIDEO_FRAME(this.photo.fileid), {
-          time,
-        });
-        const { fileid, folder } = res.data;
-
-        // Keep the frame next to the video in the album
-        const { user, name } = this.$route.params;
-        if (this.routeIsAlbums && user && name) {
-          for await (const _ of dav.addToAlbum(String(user), String(name), [{ fileid } as IPhoto])) {
-            // Drain the generator
-          }
-        }
-
-        showSuccess(this.t('memories', 'Frame saved to {folder}', { folder: folder || '/' }));
-        utils.bus.emit('files:file:created', { fileid });
-      } catch (e: any) {
-        showError(
-          this.t('memories', 'Failed to save frame: {error}', {
-            error: e?.response?.data?.message ?? e?.message ?? String(e),
-          }),
-        );
-      } finally {
-        this.saving = false;
-      }
-    },
-  },
+const resizeObserver = new ResizeObserver(() => {
+  stripWidth.value = strip.value?.clientWidth ?? 0;
+  void nextTick(scrollToTime);
 });
+
+const fps = computed(() => props.photo.imageInfo?.exif?.FrameRate || DEFAULT_FPS);
+
+/** Long videos follow the storyboard density, short ones span two strip widths */
+const pxPerSec = computed(() => {
+  const cue = cues.value[0];
+  const sb = cue ? (cue.w * thumbScale(cue)) / (cue.endTime - cue.startTime) : 0;
+  return Math.max(sb, (2 * stripWidth.value) / (duration.value || 1));
+});
+
+const timeStr = computed(() => {
+  const ms = Math.round(time.value * 1000);
+  const min = Math.floor(ms / 60000);
+  const sec = String(Math.floor((ms % 60000) / 1000)).padStart(2, '0');
+  return `${min}:${sec}.${String(ms % 1000).padStart(3, '0')}`;
+});
+
+onMounted(() => {
+  const { player } = props;
+  const signal = abort.signal;
+
+  void player.pause()?.catch(() => undefined);
+  time.value = player.currentTime;
+  onDurationChange();
+
+  player.addEventListener('seeked', onSeeked, { signal });
+  player.addEventListener('error', onSeeked, { signal });
+  player.addEventListener('duration-change', onDurationChange, { signal });
+  window.addEventListener('keydown', onKeydown, { capture: true, signal });
+  resizeObserver.observe(strip.value!);
+  watchFrames();
+  void loadStoryboard();
+
+  utils.fragment.push(utils.fragment.types.editor);
+});
+
+onBeforeUnmount(() => {
+  seekTimer.clear();
+  resizeObserver.disconnect();
+  getVideo()?.cancelVideoFrameCallback?.(frameCallback);
+  utils.fragment.pop(utils.fragment.types.editor);
+});
+
+utils.useBus('memories:fragment:pop:editor', close);
+
+function close() {
+  emit('close');
+}
+
+/** Provider element, which may be swapped on HLS failover */
+function getVideo(): HTMLVideoElement | null {
+  return props.player.querySelector('video');
+}
+
+function thumbScale(cue: Cue): number {
+  return STRIP_HEIGHT / cue.h;
+}
+
+/** Storyboard sprites from go-vod as strip thumbnails */
+async function loadStoryboard() {
+  if (config.vod_disable) return;
+
+  try {
+    const vtt = new URL(API.VIDEO_STORYBOARD(props.photo.fileid, 'storyboard.vtt'), window.location.href);
+    const res = await axios.get<string>(vtt.href, { responseType: 'text', signal: abort.signal });
+    const re = /([\d:.]+) --> ([\d:.]+)\n(\S+)#xywh=(\d+),(\d+),(\d+),(\d+)/g;
+    cues.value = Array.from(res.data.matchAll(re), (m) => ({
+      startTime: parseVttTime(m[1]),
+      endTime: parseVttTime(m[2]),
+      url: new URL(m[3], vtt).href,
+      x: Number(m[4]),
+      y: Number(m[5]),
+      w: Number(m[6]),
+      h: Number(m[7]),
+    }));
+    void nextTick(scrollToTime);
+  } catch (e) {
+    if (!isAbortError(e)) console.warn('FrameCapture: no storyboard', e);
+  }
+}
+
+function parseVttTime(s: string): number {
+  return s.split(':').reduce((acc, part) => acc * 60 + Number(part), 0);
+}
+
+/** Track the media time of each presented frame */
+function watchFrames() {
+  const video = getVideo();
+  if (!video?.requestVideoFrameCallback) return;
+  frameCallback = video.requestVideoFrameCallback((_, meta) => {
+    frameTime = meta.mediaTime;
+    watchFrames();
+  });
+}
+
+function onScroll() {
+  if (!strip.value || !duration.value) return;
+
+  // Ignore scroll events caused by scrollToTime
+  if (Math.abs(strip.value.scrollLeft - time.value * pxPerSec.value) < 1) return;
+
+  time.value = utils.clamp(strip.value.scrollLeft / pxPerSec.value, 0, duration.value);
+  seek(time.value);
+}
+
+/** Mouse wheels scroll the strip sideways */
+function onWheel(e: WheelEvent) {
+  strip.value?.scrollBy({ left: e.deltaX + e.deltaY });
+}
+
+/** Move to the middle of the adjacent frame */
+function step(dir: number) {
+  const frame = Math.floor(time.value * fps.value) + dir;
+  time.value = utils.clamp((frame + 0.5) / fps.value, 0, duration.value);
+  scrollToTime();
+  seek(time.value);
+}
+
+function scrollToTime() {
+  if (strip.value) strip.value.scrollLeft = time.value * pxPerSec.value;
+}
+
+/** Seek without queueing up more than one pending seek */
+function seek(to: number) {
+  pendingSeek = to;
+  if (!seeking) flushSeek();
+}
+
+function flushSeek() {
+  const to = pendingSeek;
+  pendingSeek = null;
+  if (to === null) return;
+  seeking = true;
+  seekTimer.set(onSeeked, SEEK_TIMEOUT_MS);
+  props.player.currentTime = to;
+}
+
+function onSeeked() {
+  seekTimer.clear();
+  seeking = false;
+  flushSeek();
+}
+
+function onDurationChange() {
+  duration.value = props.player.duration || props.photo.video_duration || 0;
+  void nextTick(scrollToTime);
+}
+
+/** Keep viewer and player shortcuts (e.g. delete) away while capturing */
+function onKeydown(e: KeyboardEvent) {
+  e.stopPropagation();
+  if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+    e.preventDefault();
+    step(e.key === 'ArrowLeft' ? -1 : 1);
+  } else if (e.key === 'Escape') {
+    e.preventDefault();
+    close();
+  }
+}
+
+/** Keep the frame next to the video in the open album, if any */
+async function addToAlbum(fileid: number): Promise<boolean> {
+  const { user, name } = route.params;
+  if (!routeIs.Albums || !user || !name) return true;
+
+  let added = false;
+  try {
+    for await (const ids of dav.addToAlbum(String(user), String(name), [{ fileid } as IPhoto])) {
+      added ||= ids.includes(fileid);
+    }
+  } catch (e) {
+    console.error('FrameCapture: failed to add frame to album', e);
+  }
+  return added;
+}
+
+async function save() {
+  if (saving.value) return;
+  saving.value = true;
+
+  // ffmpeg picks the first frame at or after the time, so aim just before the one on screen
+  const at = frameTime !== null ? Math.max(frameTime - 0.001, 0) : time.value;
+
+  try {
+    const res = await axios.post<{ fileid: number; folder: string | null }>(API.VIDEO_FRAME(props.photo.fileid), {
+      time: at,
+    });
+    const { fileid } = res.data;
+    const folder = res.data.folder || '/';
+
+    if (await addToAlbum(fileid)) {
+      showSuccess(t('memories', 'Frame saved to {folder}', { folder }));
+    } else {
+      showError(t('memories', 'Frame saved to {folder}, but not added to the album', { folder }));
+    }
+    utils.bus.emit('files:file:created', { fileid });
+  } catch (e: any) {
+    showError(
+      t('memories', 'Failed to save frame: {error}', {
+        error: e?.response?.data?.message ?? e?.message ?? String(e),
+      }),
+    );
+  } finally {
+    saving.value = false;
+  }
+}
 </script>
 
 <style lang="scss" scoped>
@@ -395,6 +397,7 @@ export default defineComponent({
 
   .strip {
     display: flex; // track margins count towards the scroll width
+    direction: ltr; // scrollLeft is the playback position
     overflow-x: auto;
     overflow-y: hidden;
     scrollbar-width: none;

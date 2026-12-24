@@ -1,35 +1,38 @@
 import axios from '@nextcloud/axios';
 
-import * as utils from '@services/utils';
-import staticConfig from '@services/static-config';
+import { convertFlags } from '@services/constants';
+import { config } from '@services/user-config';
 import { API } from '@services/API';
 
 import type { IDay, IPhoto } from '@typings';
+import type { AbortOpts } from '@services/utils/abort';
 
 /**
  * Get original onThisDay response.
  */
-export async function getOnThisDayRaw(now = new Date()) {
+export async function getOnThisDayRaw(opts?: AbortOpts & { now?: Date }) {
+  const signal = opts?.signal;
   const dayIds: number[] = [];
+  const now = opts?.now ?? new Date();
   const nowUTC = new Date(now.getTime() - now.getTimezoneOffset() * 60000);
 
-  const dayRange = staticConfig.getSync('onthisday_day_range');
+  const dayRange = config.onthisday_day_range;
 
   // Populate dayIds
   for (let i = 1; i <= 120; i++) {
     // +- 3 days from this day
     for (let j = -dayRange; j <= dayRange; j++) {
       const d = new Date(nowUTC);
-      d.setFullYear(d.getFullYear() - i);
-      d.setDate(d.getDate() + j);
+      d.setUTCFullYear(d.getUTCFullYear() - i);
+      d.setUTCDate(d.getUTCDate() + j);
       const dayId = Math.floor(d.getTime() / 1000 / 86400);
       dayIds.push(dayId);
     }
   }
 
-  const res = await axios.post<IPhoto[]>(API.DAYS(), { dayIds });
+  const res = await axios.post<IPhoto[]>(API.DAYS(), { dayIds }, { signal });
 
-  res.data.forEach(utils.convertFlags);
+  res.data.forEach(convertFlags);
   return res.data;
 }
 
@@ -37,9 +40,10 @@ export async function getOnThisDayRaw(now = new Date()) {
  * Get the onThisDay data
  * Query for last 120 years; should be enough
  */
-export async function getOnThisDayData(): Promise<IDay[]> {
+export async function getOnThisDayData(opts?: AbortOpts): Promise<IDay[]> {
   // Query for photos
-  let data = await getOnThisDayRaw();
+  let data = await getOnThisDayRaw(opts);
+  opts?.signal?.throwIfAborted();
 
   // Group photos by day
   const ans: IDay[] = [];

@@ -10,7 +10,7 @@ use OCA\Memories\Util;
 /**
  * Extract single full resolution frames from videos.
  */
-class VideoFrame
+final class VideoFrame
 {
     public const FOLDER = 'Video frames';
 
@@ -20,17 +20,22 @@ class VideoFrame
     private const TONEMAP = 'zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,'
         .'tonemap=hable,zscale=t=bt709:m=bt709:r=pc,format=yuvj420p';
 
+    public function __construct(
+        private BinExt $binExt,
+        private SystemConfig $systemConfig,
+    ) {}
+
     /**
      * Write the frame at the given time to a JPEG file.
      *
      * @throws \Exception if no frame could be extracted
      */
-    public static function extract(string $video, float $time, string $out): void
+    public function extract(string $video, float $time, string $out): void
     {
-        $ffmpeg = BinExt::detectFFmpeg() ?? throw new \Exception('ffmpeg not found');
+        $ffmpeg = $this->binExt->detectFFmpeg() ?? throw new \Exception('ffmpeg not found');
 
         // Fall back to the untouched frame if zscale is unavailable
-        if (self::isHdr($video) && self::run(self::args($ffmpeg, $video, $time, $out, self::TONEMAP), $out)) {
+        if ($this->isHdr($video) && self::run(self::args($ffmpeg, $video, $time, $out, self::TONEMAP), $out)) {
             return;
         }
 
@@ -43,7 +48,7 @@ class VideoFrame
      * ffmpeg arguments for one high quality JPEG frame.
      * Seeking before the input is frame accurate when decoding.
      *
-     * @return string[]
+     * @return list<string>
      */
     public static function args(string $ffmpeg, string $video, float $time, string $out, ?string $filter = null): array
     {
@@ -116,9 +121,9 @@ class VideoFrame
         );
     }
 
-    private static function isHdr(string $video): bool
+    private function isHdr(string $video): bool
     {
-        $ffprobe = SystemConfig::get('memories.vod.ffprobe');
+        $ffprobe = $this->systemConfig->get('memories.vod.ffprobe');
         if (empty($ffprobe)) {
             return false;
         }
@@ -131,7 +136,7 @@ class VideoFrame
         return \in_array(trim($out), ['smpte2084', 'arib-std-b67'], true);
     }
 
-    /** @param string[] $cmd */
+    /** @param list<string> $cmd */
     private static function run(array $cmd, string $out): bool
     {
         @unlink($out);

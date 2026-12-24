@@ -1,98 +1,119 @@
 <template>
-  <div class="dtm-container" v-if="currentmatter || viewName || routeIsBase">
+  <div class="dtm-container" v-if="currentmatter || viewName || routeIs.Base">
     <div v-if="viewName" class="header">{{ viewName }}</div>
-    <component ref="child" v-if="currentmatter" :is="currentmatter" @load="$emit('load')" />
-    <YearStrip v-if="routeIsBase" />
+    <component
+      ref="child"
+      v-if="currentmatter"
+      :is="currentmatter"
+      :key="routerStatePath(route)"
+      @load="emit('load')"
+    />
+    <YearStrip v-if="routeIs.Base" />
   </div>
 </template>
 
-<script lang="ts">
-import { defineComponent, markRaw, type Component } from 'vue';
+<script setup lang="ts">
+import { computed, markRaw, useTemplateRef, watch, type Component } from 'vue';
+import { useRoute } from 'vue-router';
 
-import UserMixin from '@mixins/UserConfig';
+import { config } from '@services/user-config';
+import { routeIs } from '@services/router';
+import { routerStatePath } from '@services/route-state';
+import initstate from '@services/init-state';
+import * as strings from '@services/strings';
+import { routeYear } from '@services/years';
 
 import AlbumDynamicTopMatter from './AlbumDynamicTopMatter.vue';
 import FolderDynamicTopMatter from './FolderDynamicTopMatter.vue';
 import PlacesDynamicTopMatterVue from './PlacesDynamicTopMatter.vue';
 import OnThisDay from './OnThisDay.vue';
 import YearStrip from './YearStrip.vue';
-import * as strings from '@services/strings';
-import { routeYear } from '@services/years';
 
 // Auto-hide top header on public shares if redundant
 import './PublicShareHeader';
 
-export default defineComponent({
+defineOptions({
   name: 'DynamicTopMatter',
-
-  components: {
-    YearStrip,
-  },
-
-  mixins: [UserMixin],
-
-  emits: {
-    load: () => true,
-  },
-
-  computed: {
-    currentmatter(): Component | null {
-      if (this.routeIsFolders || (this.routeIsFolderShare && this.initstate.shareType === 'folder')) {
-        return markRaw(FolderDynamicTopMatter);
-      } else if (this.routeIsPlaces) {
-        return markRaw(PlacesDynamicTopMatterVue);
-      } else if (this.routeIsAlbums) {
-        return markRaw(AlbumDynamicTopMatter);
-      } else if (this.routeIsBase && this.config.enable_top_memories && !routeYear()) {
-        return markRaw(OnThisDay);
-      }
-
-      return null;
-    },
-
-    /** Get view name for dynamic top matter */
-    viewName(): string {
-      // Show album name for album view
-      if (this.routeIsAlbums) {
-        return strings.albumDisplayName(this.$route.params.name?.toString() ?? String());
-      }
-
-      // Show share name for public shares, except for folder share,
-      // because the name is already present in the breadcrumbs
-      if (this.routeIsPublic && !this.routeIsFolderShare) {
-        return this.initstate.shareTitle;
-      }
-
-      // Year view of the main timeline
-      const year = routeYear();
-      if (year) return String(year);
-
-      // Only static top matter for these routes
-      if (this.routeIsTags || this.routeIsPeople || this.routeIsPlaces) {
-        return String();
-      }
-
-      return strings.viewName(this.$route.name?.toString() ?? '');
-    },
-  },
-
-  methods: {
-    refs() {
-      return this.$refs as {
-        child?: { refresh?(): Promise<boolean> };
-      };
-    },
-
-    async refresh(): Promise<boolean> {
-      if (this.currentmatter) {
-        await this.$nextTick();
-        return (await this.refs().child?.refresh?.()) ?? false;
-      }
-
-      return false;
-    },
-  },
 });
+
+const emit = defineEmits<{
+  load: [];
+}>();
+
+const route = useRoute();
+
+const child = useTemplateRef<{
+  isReady: boolean;
+  isContent: boolean;
+  refresh(): Promise<void>;
+}>('child');
+
+const year = computed(() => routeYear(route));
+
+const currentmatter = computed((): Component | null => {
+  if (routeIs.Folders || (routeIs.FolderShare && initstate.shareType === 'folder')) {
+    return markRaw(FolderDynamicTopMatter);
+  } else if (routeIs.Places) {
+    return markRaw(PlacesDynamicTopMatterVue);
+  } else if (routeIs.Albums) {
+    return markRaw(AlbumDynamicTopMatter);
+  } else if (routeIs.Base && config.enable_top_memories && !year.value) {
+    return markRaw(OnThisDay);
+  }
+
+  return null;
+});
+
+/** Check if the component has loaded */
+const isReady = computed((): boolean => {
+  return !currentmatter.value || (child.value?.isReady ?? false);
+});
+
+/** Check if the component is content */
+const isContent = computed((): boolean => {
+  return !!year.value || (!!currentmatter.value && (child.value?.isContent ?? false));
+});
+
+/** Get view name for dynamic top matter */
+const viewName = computed((): string => {
+  // Show album name for album view
+  if (routeIs.Albums) {
+    return strings.albumDisplayName(route.params.name?.toString() ?? String());
+  }
+
+  // Show share name for public shares, except for folder share,
+  // because the name is already present in the breadcrumbs
+  if (routeIs.Public && !routeIs.FolderShare) {
+    return initstate.shareTitle;
+  }
+
+  if (year.value) return String(year.value);
+
+  // Only static top matter for these routes
+  if (routeIs.Tags || routeIs.People || routeIs.Places) {
+    return String();
+  }
+
+  return strings.viewName(route.name?.toString() ?? '');
+});
+
+async function refresh(): Promise<void> {
+  try {
+    await child.value?.refresh?.();
+  } catch (e) {
+    console.error('[BUG] Disallowed throw in DynamicTopMatter::refresh():', e);
+  }
+}
+
+watch(
+  isReady,
+  (newVal) => {
+    if (newVal) emit('load');
+  },
+  { immediate: true },
+);
+
+defineExpose({ isReady, isContent, refresh });
 </script>
 
 <style lang="scss" scoped>

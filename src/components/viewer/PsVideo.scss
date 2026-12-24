@@ -8,9 +8,9 @@
     transform: translate(-50%, -50%);
     width: var(--vw, 100%);
     height: var(--vh, 100%);
-    display: flex;
     align-items: center;
     justify-content: center;
+    display: none;
 
     media-player {
       width: 100%;
@@ -55,6 +55,7 @@
       transform: none;
       width: 100%;
       height: 100%;
+      display: flex;
 
       // Bottom gradient for videos. Lives in the slide above video,
       // so it never covers the controls like the viewer-level bottom bar would.
@@ -139,6 +140,18 @@
     }
   }
 
+  // Force spinner over the poster until playback starts.
+  // Seems like a bug in vidstack - it's hidden on HLS playlist load.
+  media-player:not([data-started], [data-autoplay-error], [data-paused]) {
+    .vds-buffering-spinner {
+      opacity: 1;
+      animation: var(--media-buffering-animation, vds-buffering-spin 1s linear infinite);
+      @media (prefers-reduced-motion) {
+        animation-duration: 8s;
+      }
+    }
+  }
+
   .vds-poster {
     background-color: transparent;
   }
@@ -188,6 +201,8 @@
   }
 }
 
-.memories-viewer.fully-opened:has(.video-started) :is(.vds-poster, .pswp__img--placeholder) {
-  display: none;
+.memories-viewer.fully-opened:has(media-player[data-started]) {
+  :is(.vds-poster, .pswp__img--placeholder) {
+    display: none;
+  }
 }

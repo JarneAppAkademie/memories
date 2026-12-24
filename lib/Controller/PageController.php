@@ -12,24 +12,22 @@ use OCA\Memories\Util;
 use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
-use OCP\AppFramework\Http\ContentSecurityPolicy;
 use OCP\AppFramework\Http\Events\BeforeTemplateRenderedEvent;
 use OCP\AppFramework\Http\Response;
 use OCP\AppFramework\Http\Template\PublicTemplateResponse;
 use OCP\AppFramework\Http\TemplateResponse;
-use OCP\AppFramework\Services\IInitialState;
 use OCP\EventDispatcher\IEventDispatcher;
 use OCP\IRequest;
-use Psr\Log\LoggerInterface;
+use OCP\IUserSession;
 
 final class PageController extends Controller
 {
     public function __construct(
         IRequest $request,
         protected IEventDispatcher $eventDispatcher,
-        private IInitialState $initialState,
-        private LoggerInterface $logger,
-        private ?\OCA\Recognize\Public\ApiKeyManager $apiKeyManager,
+        private IUserSession $userSession,
+        protected SystemConfig $systemConfig,
+        protected Util $util,
     ) {
         parent::__construct(Application::APPNAME, $request);
     }
@@ -39,7 +37,7 @@ final class PageController extends Controller
     public function main(): Response
     {
         // Check native version if available
-        $nativeVer = Util::callerNativeVersion();
+        $nativeVer = $this->util->callerNativeVersion();
         if (null !== $nativeVer && version_compare($nativeVer, BinExt::NX_VER_MIN, '<')) {
             return new PublicTemplateResponse(Application::APPNAME, 'native-old');
         }
@@ -48,21 +46,12 @@ final class PageController extends Controller
         \OCP\Util::addScript(Application::APPNAME, 'memories-main');
 
         // Additional setup for Recognize
-        if (Util::recognizeIsInstalled()) {
-            // Auto translation for tags
+        if ($this->systemConfig->recognizeIsInstalled()) {
             \OCP\Util::addTranslations('recognize');
-            // Obtain API Key
-            if (null !== $this->apiKeyManager) {
-                try {
-                    $this->initialState->provideInitialState('recognizeApiKey', $this->apiKeyManager->generateApiKey());
-                } catch (\JsonException $e) {
-                    $this->logger->error('Failed to generate recognize api key', ['exception' => $e]);
-                }
-            }
         }
 
         $response = new TemplateResponsePatch(Application::APPNAME, 'main', self::getMainParams());
-        $response->setContentSecurityPolicy(self::getCSP());
+        $response->setContentSecurityPolicy($this->systemConfig->getCSP());
         $response->cacheFor(0);
 
         // Check if requested from native app
@@ -71,53 +60,6 @@ final class PageController extends Controller
         }
 
         return $response;
-    }
-
-    /** Get the common content security policy */
-    public static function getCSP(): ContentSecurityPolicy
-    {
-        $policy = new ContentSecurityPolicy();
-
-        // Image domains MUST be added to the connect domain list
-        // because of the service worker fetch() call
-        $addImageDomain = static function (string $url) use (&$policy): void {
-            $policy->addAllowedImageDomain($url);
-            $policy->addAllowedConnectDomain($url);
-        };
-
-        // Create base policy
-        $policy->addAllowedWorkerSrcDomain("'self'");
-        $policy->addAllowedScriptDomain("'self'");
-        $policy->addAllowedFrameDomain("'self'");
-        $policy->addAllowedImageDomain("'self'");
-        $policy->addAllowedMediaDomain("'self'");
-        $policy->addAllowedConnectDomain("'self'");
-
-        // Video player
-        $policy->addAllowedWorkerSrcDomain('blob:');
-        $policy->addAllowedScriptDomain('blob:');
-        $policy->addAllowedMediaDomain('blob:');
-
-        // Image editor
-        $policy->addAllowedConnectDomain('data:');
-
-        // Allow CSP domains of configured map tile servers
-        foreach (SystemConfig::get('memories.map.tile_servers') as $tile) {
-            foreach ((array) ($tile['csp'] ?? []) as $csp) {
-                $addImageDomain((string) $csp);
-            }
-        }
-
-        // Native communication
-        $addImageDomain('http://127.0.0.1');
-
-        // Allow configured location search provider
-        $searchHost = parse_url((string) SystemConfig::get('memories.places.search.url'), PHP_URL_HOST);
-        if (\is_string($searchHost) && '' !== $searchHost) {
-            $policy->addAllowedConnectDomain($searchHost);
-        }
-
-        return $policy;
     }
 
     /**
@@ -216,6 +158,13 @@ final class PageController extends Controller
 
     #[NoAdminRequired]
     #[NoCSRFRequired]
+    public function search(): Response
+    {
+        return $this->main();
+    }
+
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
     public function nxsetup(): Response
     {
         return $this->main();
@@ -233,10 +182,10 @@ final class PageController extends Controller
      *
      * @return array<array<string, null|string>>
      */
-    public static function getLinkHeaders(): array
+    public function getLinkHeaders(): array
     {
-        $user = \OC::$server->get(\OCP\IUserSession::class)->getUser();
-        \OC::$server->get(\OCP\EventDispatcher\IEventDispatcher::class)->dispatchTyped(new BeforeTemplateRenderedEvent(
+        $user = $this->userSession->getUser();
+        $this->eventDispatcher->dispatchTyped(new BeforeTemplateRenderedEvent(
             null !== $user,
             new TemplateResponse(Application::APPNAME, 'main', [], TemplateResponse::RENDER_AS_BLANK),
         ));

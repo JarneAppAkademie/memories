@@ -20,6 +20,7 @@ function tok(url: string) {
 export const enum DaysFilterType {
   FAVORITES = 'fav',
   VIDEOS = 'vid',
+  PANO = 'pano',
   FOLDER = 'folder',
   ARCHIVE = 'archive',
   ALBUM = 'albums',
@@ -148,6 +149,10 @@ export class API {
     return gen(`${BASE}/image/album/{id}`, { id });
   }
 
+  static IMAGE_REINDEX(id: number) {
+    return gen(`${BASE}/image/reindex/{id}`, { id });
+  }
+
   static IMAGE_DECODABLE(id: number, etag?: string) {
     return tok(API.Q(gen(`${BASE}/image/decodable/{id}`, { id }), { etag }));
   }
@@ -160,13 +165,16 @@ export class API {
     return tok(gen(`${BASE}/image/delete/{id}`, { id }));
   }
 
-  static VIDEO_TRANSCODE(fileid: number, file = 'index.m3u8') {
+  static VIDEO_TRANSCODE(fileid: number, file = 'index.m3u8', codecs?: string[]) {
     return tok(
-      gen(`${BASE}/video/transcode/{client}/{fileid}/{file}`, {
-        client: _m.video.clientId,
-        fileid,
-        file,
-      }),
+      API.Q(
+        gen(`${BASE}/video/transcode/{client}/{fileid}/{file}`, {
+          client: _m.video.clientId,
+          fileid,
+          file,
+        }),
+        { codecs: codecs?.join(',') },
+      ),
     );
   }
 
@@ -196,8 +204,12 @@ export class API {
     return tok(gen(`${BASE}/download/{handle}`, { handle }));
   }
 
-  static STREAM_FILE(id: number) {
-    return tok(gen(`${BASE}/stream/{id}`, { id }));
+  static DOWNLOAD_ONE(fileid: number) {
+    return tok(API.Q(gen(`${BASE}/stream/{fileid}`, { fileid }), { attachment: true }));
+  }
+
+  static STREAM_FILE(fileid: number) {
+    return tok(gen(`${BASE}/stream/{fileid}`, { fileid }));
   }
 
   static SHARE_LINKS() {
@@ -228,6 +240,10 @@ export class API {
     return gen(`${BASE}/system-status`);
   }
 
+  static RECOGNIZE_API_KEY() {
+    return gen(`${BASE}/recognize/api-key`);
+  }
+
   static FAILURE_LOGS() {
     return gen(`${BASE}/failure-logs`);
   }
@@ -246,5 +262,9 @@ export class API {
 
   static MAP_INIT() {
     return tok(gen(`${BASE}/map/init`));
+  }
+
+  static LENS_SEARCH() {
+    return gen(`${BASE}/lens/search`);
   }
 }

@@ -78,7 +78,16 @@ func stubVariantManager(t *testing.T, keyFail bool) *core.Manager {
 	cfg := config.Defaults("test")
 	cfg.TempDir = t.TempDir()
 	cfg.FFprobe = bin
-	m, err := core.NewManager(cfg, "input.mp4", "id", 0, "", 1, make(chan core.IdleEvent, 1))
+	m, err := core.NewManager(core.NewManagerArgs{
+		C: cfg,
+		ManagerParams: core.ManagerParams{
+			URL:      "http://localhost/input.mp4",
+			StreamID: "id",
+			TConfig:  config.TCfg{ChunkSize: 3},
+		},
+		Generation: 1,
+		Idle:       make(chan core.IdleEvent, 1),
+	})
 	require.NoError(t, err)
 	t.Cleanup(m.Destroy)
 	return m
@@ -87,7 +96,7 @@ func stubVariantManager(t *testing.T, keyFail bool) *core.Manager {
 func TestVariantPlaylistLazyDirect(t *testing.T) {
 	m := stubVariantManager(t, false)
 
-	got, err := VariantPlaylist(m, "480p", 4, "")
+	got, err := VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "480p", "")
 	require.NoError(t, err)
 	require.Contains(t, got, "480p-000000.ts")
 	require.False(t, m.CopyProbed())
@@ -96,7 +105,7 @@ func TestVariantPlaylistLazyDirect(t *testing.T) {
 
 	_, ok = m.EnsureCopySegments()
 	require.True(t, ok)
-	got, err = VariantPlaylist(m, "direct", 4, "")
+	got, err = VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "direct", "")
 	require.NoError(t, err)
 	require.Contains(t, got, "direct-000000.ts")
 }
@@ -104,12 +113,12 @@ func TestVariantPlaylistLazyDirect(t *testing.T) {
 func TestVariantPlaylistDirectPending(t *testing.T) {
 	m := stubVariantManager(t, false)
 
-	_, err := VariantPlaylist(m, "direct", 4, "")
+	_, err := VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "direct", "")
 	require.ErrorIs(t, err, core.ErrCopyPending)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		got, err := VariantPlaylist(m, "direct", 4, "")
+		got, err := VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "direct", "")
 		if err == nil {
 			require.Contains(t, got, "direct-000000.ts")
 			return
@@ -125,12 +134,12 @@ func TestVariantPlaylistDirectPending(t *testing.T) {
 func TestVariantPlaylistDirectFallback(t *testing.T) {
 	m := stubVariantManager(t, true)
 
-	_, err := VariantPlaylist(m, "direct", 4, "")
+	_, err := VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "direct", "")
 	require.ErrorIs(t, err, core.ErrCopyPending)
 
 	deadline := time.Now().Add(10 * time.Second)
 	for {
-		got, err := VariantPlaylist(m, "direct", 4, "")
+		got, err := VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "direct", "")
 		if err == nil {
 			require.Contains(t, got, "direct-000000.ts")
 			require.NotContains(t, got, "max-")
@@ -145,6 +154,6 @@ func TestVariantPlaylistDirectFallback(t *testing.T) {
 	}
 
 	// Lower renditions still serve.
-	_, err = VariantPlaylist(m, "480p", 4, "")
+	_, err = VariantPlaylist(m, config.TCfg{ChunkSize: 4}, "480p", "")
 	require.NoError(t, err)
 }

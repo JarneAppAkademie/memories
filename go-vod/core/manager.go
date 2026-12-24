@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"io"
 	"log"
 	"math"
 	"net/http"
 	"os"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,9 +32,20 @@ var ErrCopyPending = errors.New("keyframe probe pending")
 type Manager struct {
 	// c is the shared server config.
 	c *config.Config
+	// tc is the per-request transcode config.
+	tc config.TCfg
 
-	// path is the source file served.
-	path string
+	// url is the Nextcloud file endpoint streamed with Range requests.
+	// With usesTemp it is fetched once to input before probing.
+	url string
+	// input is the actual ffmpeg/ffprobe input
+	input string
+	// usesTemp marks inputs served from a temp file download.
+	usesTemp bool
+	// serviceToken is the short-lived provisioned token sent back upstream.
+	// Refreshed on every request since each carries a new token.
+	tokenMu      sync.RWMutex
+	serviceToken string
 	// fileid keys the on-disk cache; etag validates it.
 	fileid int64
 	etag   string
@@ -50,8 +63,11 @@ type Manager struct {
 	// probe holds the source properties, immutable after creation.
 	probe *ProbeVideoData
 
-	// copyEligible is set from the base probe (h264, no rotation) and is
-	// immutable after creation. It only says keyframes are worth trying.
+	// playableCodecs lists browser-playable codecs; immutable after creation.
+	playableCodecs []string
+
+	// copyEligible is set from the base probe (playable codec, no rotation)
+	// and is immutable after creation. It only says keyframes are worth trying.
 	copyEligible bool
 
 	// copyMu guards srcSegments and copyProbed with brief critical
@@ -79,6 +95,7 @@ type ProbeVideoData struct {
 	BitRate   int
 	Rotation  int
 	HDR       bool
+	BitDepth  int
 	Audio     ffmpeg.AudioInfo
 }
 
@@ -90,37 +107,61 @@ type Rendition struct {
 	Order   int
 }
 
-func NewManager(c *config.Config, path string, id string, fileid int64, etag string, generation uint64, idle chan IdleEvent) (*Manager, error) {
+// NewManagerArgs bundles NewManager construction args.
+type NewManagerArgs struct {
+	ManagerParams
+	C          *config.Config
+	Generation uint64
+	Idle       chan IdleEvent
+}
+
+func NewManager(a NewManagerArgs) (*Manager, error) {
 	m := &Manager{
-		c:          c,
-		path:       path,
-		id:         id,
-		fileid:     fileid,
-		etag:       etag,
-		generation: generation,
-		idle:       idle,
+		c:              a.C,
+		tc:             a.TConfig,
+		url:            a.URL,
+		input:          a.URL,
+		usesTemp:       a.UsesTemp,
+		serviceToken:   a.ServiceToken,
+		id:             a.StreamID,
+		fileid:         a.FileID,
+		etag:           a.Etag,
+		generation:     a.Generation,
+		idle:           a.Idle,
+		playableCodecs: a.PlayableCodecs,
 	}
 	m.streams = make(map[string]*Stream)
 
 	h := fnv.New32a()
-	h.Write([]byte(path))
+	h.Write([]byte(m.url))
 	ph := fmt.Sprint(h.Sum32())
-	m.tempDir = fmt.Sprintf("%s/%s-%s", m.c.TempDir, id, ph)
+	m.tempDir = fmt.Sprintf("%s/%s-%s", m.c.TempDir, m.id, ph)
 
 	// Delete temp dir if exists
 	os.RemoveAll(m.tempDir)
 	os.MkdirAll(m.tempDir, 0755)
 
+	// Temp-file inputs need full file downloaded.
+	if m.usesTemp {
+		if err := m.downloadTemp(); err != nil {
+			os.RemoveAll(m.tempDir)
+			return nil, err
+		}
+	}
+
 	if err := m.ffprobe(); err != nil {
+		if m.usesTemp {
+			os.RemoveAll(m.tempDir)
+		}
 		return nil, err
 	}
 
 	// Possible streams
-	m.streams["480p"] = &Stream{c: c, m: m, quality: "480p", height: 480, width: 854, bitrate: 400}
-	m.streams["720p"] = &Stream{c: c, m: m, quality: "720p", height: 720, width: 1280, bitrate: 700}
-	m.streams["1080p"] = &Stream{c: c, m: m, quality: "1080p", height: 1080, width: 1920, bitrate: 1000}
-	m.streams["1440p"] = &Stream{c: c, m: m, quality: "1440p", height: 1440, width: 2560, bitrate: 1400}
-	m.streams["2160p"] = &Stream{c: c, m: m, quality: "2160p", height: 2160, width: 3840, bitrate: 3000}
+	m.streams["480p"] = &Stream{c: m.c, m: m, quality: "480p", height: 480, width: 854, bitrate: 400}
+	m.streams["720p"] = &Stream{c: m.c, m: m, quality: "720p", height: 720, width: 1280, bitrate: 700}
+	m.streams["1080p"] = &Stream{c: m.c, m: m, quality: "1080p", height: 1080, width: 1920, bitrate: 1000}
+	m.streams["1440p"] = &Stream{c: m.c, m: m, quality: "1440p", height: 1440, width: 2560, bitrate: 1400}
+	m.streams["2160p"] = &Stream{c: m.c, m: m, quality: "2160p", height: 2160, width: 3840, bitrate: 3000}
 
 	// height is our primary dimension for scaling
 	// using the probed size, we adjust the width of the stream
@@ -188,7 +229,7 @@ func NewManager(c *config.Config, path string, id string, fileid int64, etag str
 	// so index.m3u8 and 480p etc stay fast.
 	if m.IsCopyEligible() {
 		m.streams[QUALITY_DIRECT] = &Stream{
-			c: c, m: m,
+			c: m.c, m: m,
 			quality: QUALITY_DIRECT,
 			height:  m.probe.Height,
 			width:   m.probe.Width,
@@ -197,7 +238,7 @@ func NewManager(c *config.Config, path string, id string, fileid int64, etag str
 		}
 	} else {
 		m.streams[QUALITY_MAX] = &Stream{
-			c: c, m: m,
+			c: m.c, m: m,
 			quality: QUALITY_MAX,
 			height:  m.probe.Height,
 			width:   m.probe.Width,
@@ -212,7 +253,7 @@ func NewManager(c *config.Config, path string, id string, fileid int64, etag str
 		go stream.Run()
 	}
 
-	log.Printf("%s: new manager for %s", m.id, m.path)
+	log.Printf("%s: new manager for file %d", m.id, m.fileid)
 
 	// Check for inactivity
 	go func() {
@@ -263,9 +304,6 @@ func (m *Manager) Destroy() {
 
 	// Delete temp dir
 	os.RemoveAll(m.tempDir)
-
-	// Delete file if temp
-	freeIfTemp(m.c.TempDir, m.path)
 }
 
 func (m *Manager) Renditions() []Rendition {
@@ -284,6 +322,20 @@ func (m *Manager) Renditions() []Rendition {
 
 func (m *Manager) Duration() time.Duration {
 	return m.probe.Duration
+}
+
+func (m *Manager) getServiceToken() string {
+	m.tokenMu.RLock()
+	defer m.tokenMu.RUnlock()
+	return m.serviceToken
+}
+
+func (m *Manager) refreshServiceToken(serviceToken string) {
+	if serviceToken != "" {
+		m.tokenMu.Lock()
+		defer m.tokenMu.Unlock()
+		m.serviceToken = serviceToken
+	}
 }
 
 func (m *Manager) IsCopyEligible() bool {
@@ -315,11 +367,11 @@ func (m *Manager) TryCacheCopySegments() ([]ffmpeg.Segment, bool) {
 	if segs, ok := m.CopySegments(); ok {
 		return segs, true
 	}
-	keys, ok := LoadCachedKeyframes(m.c.ResolvedCacheDir(), m.fileid, m.etag)
+	keys, ok := LoadCachedKeyframes(m.c.CacheDir(), m.fileid, m.etag)
 	if !ok {
 		return nil, false
 	}
-	segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.c.ChunkSize)
+	segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.tc.ChunkSize)
 	if len(segs) == 0 {
 		return nil, false
 	}
@@ -357,7 +409,7 @@ func (m *Manager) EnsureCopySegments() ([]ffmpeg.Segment, bool) {
 		probed := m.copyProbed
 		m.copyMu.Unlock()
 		if probed {
-			return nil, fmt.Errorf("keyframe probe already failed for %s", m.path)
+			return nil, fmt.Errorf("keyframe probe already failed for file %d", m.fileid)
 		}
 
 		// Long ffprobe with no locks held.
@@ -422,29 +474,38 @@ func (m *Manager) ServeFullVideo(w http.ResponseWriter, r *http.Request, quality
 }
 
 func (m *Manager) ffprobe() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	if probe, ok := LoadCachedProbe(m.c.CacheDir(), m.fileid, m.etag); ok {
+		log.Printf("%s: probe cache hit", m.id)
+		m.probe = probe
+	} else {
+		log.Printf("%s: probe cache miss", m.id)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
-	info, err := ffmpeg.Probe(ctx, m.c.FFprobe, m.path)
-	if err != nil {
-		return err
-	}
+		info, err := ffmpeg.Probe(ctx, m.c.FFprobe, m.ffmpegInput(), m.inputHeaders())
+		if err != nil {
+			return err
+		}
 
-	m.probe = &ProbeVideoData{
-		Width:     info.Width,
-		Height:    info.Height,
-		Duration:  info.Duration,
-		FrameRate: info.FrameRate,
-		CodecName: info.CodecName,
-		BitRate:   info.BitRate,
-		Rotation:  info.Rotation,
-		HDR:       info.HDR,
-		Audio:     info.Audio,
+		m.probe = &ProbeVideoData{
+			Width:     info.Width,
+			Height:    info.Height,
+			Duration:  info.Duration,
+			FrameRate: info.FrameRate,
+			CodecName: info.CodecName,
+			BitRate:   info.BitRate,
+			Rotation:  info.Rotation,
+			HDR:       info.HDR,
+			BitDepth:  info.BitDepth,
+			Audio:     info.Audio,
+		}
+
+		StoreCachedProbe(m.c.CacheDir(), m.fileid, m.etag, m.probe)
 	}
 
 	// Copy eligibility is cheap (codec + rotation); keyframes come later
 	// via EnsureCopySegments on direct.m3u8, so creation stays fast.
-	m.copyEligible = m.probe.CodecName == CODEC_H264 && m.probe.Rotation == 0
+	m.copyEligible = m.probe.Rotation == 0 && IsCodecPlayable(m.probe.CodecName, m.playableCodecs)
 
 	return nil
 }
@@ -452,27 +513,93 @@ func (m *Manager) ffprobe() error {
 // probeCopy extracts keyframes and derives the copy grid.
 // Lock-free; EnsureCopySegments publishes the result under copyMu.
 func (m *Manager) probeCopy() ([]ffmpeg.Segment, error) {
-	cachePath := KeyframeCachePath(m.c.ResolvedCacheDir(), m.fileid)
-	if keys, ok := LoadCachedKeyframes(m.c.ResolvedCacheDir(), m.fileid, m.etag); ok {
+	cachePath := KeyframeCachePath(m.c.CacheDir(), m.fileid)
+	if keys, ok := LoadCachedKeyframes(m.c.CacheDir(), m.fileid, m.etag); ok {
 		log.Printf("%s: keyframe cache hit %s", m.id, cachePath)
-		segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.c.ChunkSize)
+		segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.tc.ChunkSize)
 		if len(segs) == 0 {
-			return nil, fmt.Errorf("no keyframe grid for %s", m.path)
+			return nil, fmt.Errorf("no keyframe grid for file %d", m.fileid)
 		}
 		return segs, nil
 	}
 	log.Printf("%s: keyframe cache miss %s", m.id, cachePath)
 
-	keys, err := ffmpeg.Keyframes(context.Background(), m.c.FFprobe, m.path)
+	keys, err := ffmpeg.Keyframes(context.Background(), m.c.FFprobe, m.ffmpegInput(), m.inputHeaders())
 	if err != nil {
 		return nil, err
 	}
-	if err := StoreCachedKeyframes(m.c.ResolvedCacheDir(), m.fileid, m.etag, keys); err != nil {
+	if err := StoreCachedKeyframes(m.c.CacheDir(), m.fileid, m.etag, keys); err != nil {
 		log.Printf("%s: keyframe cache store failed: %v", m.id, err)
 	}
-	segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.c.ChunkSize)
+	segs := ffmpeg.CopySegments(keys, m.probe.Duration, m.tc.ChunkSize)
 	if len(segs) == 0 {
-		return nil, fmt.Errorf("no keyframe grid for %s", m.path)
+		return nil, fmt.Errorf("no keyframe grid for file %d", m.fileid)
 	}
 	return segs, nil
+}
+
+// downloadTemp fetches the input URL once into the manager temp dir.
+func (m *Manager) downloadTemp() error {
+	req, err := http.NewRequest("GET", m.url, nil)
+	if err != nil {
+		return err
+	}
+	if token := m.getServiceToken(); token != "" {
+		req.Header.Set(ServiceTokenHeader, token)
+	}
+
+	res, err := UpstreamClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("download temp %s: status %d", m.url, res.StatusCode)
+	}
+	if res.ContentLength > MaxTempDownloadSize {
+		return fmt.Errorf("download temp %s: too large %d", m.url, res.ContentLength)
+	}
+
+	tmp := filepath.Join(m.tempDir, "input.mp4")
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	n, err := io.Copy(f, io.LimitReader(res.Body, MaxTempDownloadSize+1))
+	if err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	if n > MaxTempDownloadSize {
+		os.Remove(tmp)
+		return fmt.Errorf("download temp %s: exceeds %d bytes", m.url, MaxTempDownloadSize)
+	}
+	if st, err := f.Stat(); err != nil || st.Size() == 0 {
+		os.Remove(tmp)
+		if err == nil {
+			err = fmt.Errorf("download temp %s: empty body", m.url)
+		}
+		return err
+	}
+
+	m.input = tmp
+	return nil
+}
+
+// inputHeaders renders auth headers for remote inputs only.
+func (m *Manager) inputHeaders() string {
+	if m.usesTemp {
+		return ""
+	}
+	return HeadersBlock(m.getServiceToken())
+}
+
+// ffmpegInput is the actual ffprobe/ffmpeg input: temp file when usesTemp
+func (m *Manager) ffmpegInput() string {
+	if m.input != "" {
+		return m.input
+	}
+	return m.url
 }

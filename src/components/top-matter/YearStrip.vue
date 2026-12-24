@@ -24,56 +24,47 @@
   </div>
 </template>
 
-<script lang="ts">
-import { defineComponent } from 'vue';
+<script setup lang="ts">
+import { computed, onMounted, useTemplateRef, watch } from 'vue';
+import { useRoute, useRouter } from 'vue-router';
 
 import NcButton from '@nextcloud/vue/components/NcButton';
 
-import { openYear, routeYear, timelineYears } from '@services/years';
+import { t, n } from '@services/l10n';
+import { routes } from '@services/router';
+import { routeYear, timelineYears } from '@services/years';
 
 import CloseIcon from 'vue-material-design-icons/Close.vue';
 
-export default defineComponent({
-  name: 'YearStrip',
+const route = useRoute();
+const router = useRouter();
 
-  components: {
-    NcButton,
-    CloseIcon,
-  },
+const strip = useTemplateRef<HTMLDivElement>('strip');
 
-  computed: {
-    years() {
-      return timelineYears.value;
-    },
+const years = timelineYears;
+const selected = computed(() => routeYear(route));
 
-    selected(): number | null {
-      return routeYear();
-    },
-  },
+onMounted(scrollToActive);
 
-  watch: {
-    selected: 'scrollToActive',
-    'years.length': 'scrollToActive',
-  },
+watch([selected, () => years.value.length], scrollToActive, { flush: 'post' });
 
-  mounted() {
-    this.scrollToActive();
-  },
+/** Open the year view, or the full timeline for null */
+function openYear(year: number | null) {
+  const query = { ...route.query, year: year ? String(year) : undefined };
+  void router.push({ name: routes.Base.name, query });
+}
 
-  methods: {
-    openYear,
-
-    async scrollToActive() {
-      await this.$nextTick();
-      const strip = this.$refs.strip as HTMLDivElement | undefined;
-      strip?.querySelector('.active')?.scrollIntoView({ block: 'nearest', inline: 'center' });
-    },
-  },
-});
+/** Center the selected year without scrolling the timeline */
+function scrollToActive() {
+  const el = strip.value;
+  const active = el?.querySelector<HTMLElement>('.active');
+  if (el && active) el.scrollLeft = active.offsetLeft - (el.clientWidth - active.offsetWidth) / 2;
+}
 </script>
 
 <style lang="scss" scoped>
 .year-strip {
+  position: relative;
   display: flex;
   gap: 4px;
   overflow-x: auto;

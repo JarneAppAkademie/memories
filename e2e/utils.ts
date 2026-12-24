@@ -58,11 +58,7 @@ export class DavClient {
 
   // Get props via WebDAV PROPFIND on the given path relative to the DAV root,
   // e.g. `files/${username}/Photos/test.jpg`. Returns the list of found props.
-  async propfind(
-    davPath: string,
-    props: Record<string, string>,
-    depth: number | 'infinity' = 0,
-  ): Promise<any[]> {
+  async propfind(davPath: string, props: Record<string, string>, depth: number | 'infinity' = 0): Promise<any[]> {
     const cleanPath = DavClient.encodeDavPath(davPath);
     const res = await this.request.fetch(`${baseUrl}/remote.php/dav/${cleanPath}`, {
       method: 'PROPFIND',
@@ -146,6 +142,23 @@ export class DavClient {
         return;
       }
       throw new Error(`mkcol MKCOL failed for ${davPath} (${cleanPath}): ${res.status()} ${res.statusText()}`);
+    }
+  }
+
+  // Upload file content to the given user file path using WebDAV PUT.
+  async putFile(targetPath: string, data: Buffer | string, contentType = 'application/octet-stream'): Promise<void> {
+    const cleanPath = DavClient.encodeDavPath(`files/${username}/${targetPath.replace(/^\/+/, '')}`);
+
+    const res = await this.request.fetch(`${baseUrl}/remote.php/dav/${cleanPath}`, {
+      method: 'PUT',
+      headers: {
+        ...e2eHeaders(),
+        'Content-Type': contentType,
+      },
+      data,
+    });
+    if (!res.ok()) {
+      throw new Error(`putFile PUT failed for ${targetPath}: ${res.status()} ${res.statusText()}`);
     }
   }
 

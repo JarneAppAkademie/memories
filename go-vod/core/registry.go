@@ -2,9 +2,6 @@ package core
 
 import (
 	"log"
-	"os"
-	"path/filepath"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -26,6 +23,19 @@ type IdleEvent struct {
 	Generation uint64
 }
 
+// ManagerParams identifies a manager for a file and client. Token is
+// per-request auth material, refreshed on hits, never identity.
+type ManagerParams struct {
+	URL            string
+	StreamID       string
+	FileID         int64
+	Etag           string
+	ServiceToken   string
+	PlayableCodecs []string
+	TConfig        config.TCfg
+	UsesTemp       bool
+}
+
 func NewRegistry(cfg *config.Config, idle chan IdleEvent) *Registry {
 	return &Registry{
 		cfg:     cfg,
@@ -34,52 +44,62 @@ func NewRegistry(cfg *config.Config, idle chan IdleEvent) *Registry {
 	}
 }
 
-func (r *Registry) GetOrCreate(path, streamID string, fileid int64, etag string) (*Manager, error) {
-	if m := r.get(path, streamID, etag); m != nil {
+func (r *Registry) GetOrCreate(p ManagerParams) (*Manager, error) {
+	if m := r.get(p); m != nil {
+		m.refreshServiceToken(p.ServiceToken)
 		return m, nil
 	}
 
-	v, err, _ := r.sf.Do(streamID+"\x00"+path, func() (any, error) {
-		if m := r.get(path, streamID, etag); m != nil {
+	v, err, _ := r.sf.Do(p.StreamID+"\x00"+p.URL, func() (any, error) {
+		if m := r.get(p); m != nil {
 			return m, nil
 		}
-		return r.create(path, streamID, fileid, etag)
+		return r.create(p)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return v.(*Manager), nil
+	m := v.(*Manager)
+	m.refreshServiceToken(p.ServiceToken)
+	return m, nil
 }
 
-func (r *Registry) get(path, streamID, etag string) *Manager {
+func (r *Registry) get(p ManagerParams) *Manager {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	m := r.members[streamID]
-	if m == nil || m.path != path {
+	m := r.members[p.StreamID]
+	if m == nil || m.url != p.URL {
 		return nil
 	}
-	if etag != "" && m.etag != "" && m.etag != etag {
+	if m.usesTemp != p.UsesTemp {
+		return nil
+	}
+	if p.Etag != "" && m.etag != "" && m.etag != p.Etag {
 		return nil
 	}
 	return m
 }
 
-func (r *Registry) create(path, streamID string, fileid int64, etag string) (*Manager, error) {
-	manager, err := NewManager(r.cfg, path, streamID, fileid, etag, r.gen.Add(1), r.idle)
+func (r *Registry) create(p ManagerParams) (*Manager, error) {
+	manager, err := NewManager(NewManagerArgs{
+		ManagerParams: p,
+		C:             r.cfg,
+		Generation:    r.gen.Add(1),
+		Idle:          r.idle,
+	})
 	if err != nil {
 		log.Println("Error creating manager", err)
-		freeIfTemp(r.cfg.TempDir, path)
 		return nil, err
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if old := r.members[streamID]; old != nil {
+	if old := r.members[p.StreamID]; old != nil {
 		old.Destroy()
 	}
-	r.members[streamID] = manager
+	r.members[p.StreamID] = manager
 	return manager, nil
 }
 
@@ -90,10 +110,4 @@ func (r *Registry) Remove(streamID string, generation uint64) {
 		return
 	}
 	delete(r.members, streamID)
-}
-
-func freeIfTemp(tempDir, path string) {
-	if filepath.Dir(path) == filepath.Clean(tempDir) && strings.Contains(path, "-govod-temp-") {
-		os.Remove(path)
-	}
 }

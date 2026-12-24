@@ -1,8 +1,10 @@
-import { showError } from '@nextcloud/dialogs';
+import { showError } from '@services/utils/dialog';
 
 import { translate as t } from '@services/l10n';
-import staticConfig from '@services/static-config';
-import * as utils from '@services/utils';
+import { config } from '@services/user-config';
+import { constants } from '@services/constants';
+import { getPlayableVideoCodecsSync } from '@services/video/codec';
+import * as utils from '@services/utils/common';
 import * as nativex from '@native';
 import { API } from '@services/API';
 
@@ -82,10 +84,12 @@ const HLS_LIVE_CONFIG: Partial<HlsConfig> = {
   },
   errorPenaltyExpireMs: 3000,
   /** Smooth estimate: cold transcode latency is not low bandwidth. */
-  abrEwmaFastVoD: 6,
-  abrEwmaSlowVoD: 18,
+  abrEwmaFastVoD: 10,
+  abrEwmaSlowVoD: 15,
+  abrEwmaDefaultEstimate: 8000000,
+  abrMaxWithRealBitrate: true,
   /** Down fast, up only on sustained headroom. */
-  abrBandWidthFactor: 0.9,
+  abrBandWidthFactor: 0.8,
   abrBandWidthUpFactor: 0.5,
   /** Keep abandon responsive; slow transcode must downswitch, not stall. */
   maxStarvationDelay: 4,
@@ -125,7 +129,7 @@ class VideoContentSetup {
   wakeLock: WakeLockSentinel | null = null;
 
   /** Vidstack chunk, prefetched so controls mount instantly on activation */
-  private vidstack = import('@services/vidstack');
+  private vidstack = import('@services/video/vidstack');
 
   constructor(lightbox: PhotoSwipe) {
     this.initLightboxEvents(lightbox);
@@ -162,12 +166,6 @@ class VideoContentSetup {
       this.destroyPlayer(pswp.currSlide?.content as VideoContent);
     });
 
-    // Reveal once the opening animation lands; until then the placeholder
-    // carries the transition. Vue applies fully-opened on next tick, so defer.
-    pswp.on('openingAnimationEnd', () => {
-      window.setTimeout(() => this.maybeRevealPlayer(pswp.currSlide?.content as VideoContent), 50);
-    });
-
     // Prevent closing when video fullscreen is active
     pswp.on('pointerMove', (e) => {
       if (document.fullscreenElement?.tagName === 'MEDIA-PLAYER') {
@@ -186,7 +184,7 @@ class VideoContentSetup {
   getHLSsrc(content: VideoContent): PlayerSrc {
     const fileid = content.data.photo.fileid;
     return {
-      src: API.VIDEO_TRANSCODE(fileid),
+      src: API.VIDEO_TRANSCODE(fileid, 'index.m3u8', getPlayableVideoCodecsSync()),
       type: 'application/x-mpegurl',
     };
   }
@@ -205,11 +203,18 @@ class VideoContentSetup {
     const local = this.getLocalSrc(content);
     if (local) {
       return { src: local, videoIsHls: false };
-    } else if (!staticConfig.getSync('vod_disable')) {
+    } else if (!config.vod_disable) {
       return { src: this.getHLSsrc(content), videoIsHls: true };
     } else {
       return { src: this.getDirectSrc(content), videoIsHls: false };
     }
+  }
+
+  getPosterSrc(content: PsContent): string {
+    return utils.getPreviewUrl({
+      photo: content.data.photo,
+      msize: 1024,
+    });
   }
 
   async initPlayer(content: VideoContent) {
@@ -226,9 +231,6 @@ class VideoContentSetup {
   }
 
   async initPlayerInner(content: VideoContent) {
-    // Prevent screen from sleeping
-    this.getWakeLock();
-
     const { isHLSProvider, Hls } = await this.vidstack;
 
     // Slide may have been destroyed or deactivated while loading the player chunk
@@ -237,19 +239,25 @@ class VideoContentSetup {
     }
 
     // Late mount: controls render now, media loads since the slide is active.
-    // Starts hidden, revealed once fully opened; poster thumbs pre-playback.
     const { src, videoIsHls } = this.getPreferredSrc(content);
 
     // Make elements.
     const player = document.createElement('media-player') as MediaPlayerElement;
-    player.style.opacity = '0';
     player.src = src;
-    player.poster = content.data.msrc ?? '';
+    player.poster = this.getPosterSrc(content);
     player.title = content.data.photo.basename ?? '';
     player.playsInline = true;
-    player.preload = 'metadata';
-    player.autoPlay = true;
-    if (staticConfig.getSync('video_loop')) {
+
+    if (config.video_autoplay === 'true') {
+      player.preload = 'metadata';
+      player.autoPlay = true;
+    } else {
+      player.preload = 'none';
+      player.load = 'play';
+      player.autoPlay = false;
+    }
+
+    if (config.video_loop) {
       player.loop = true;
     }
 
@@ -285,7 +293,7 @@ class VideoContentSetup {
       }
 
       // Prevent showing any default poster like a big play button.
-      providerEl.querySelector('video')?.setAttribute('poster', utils.constants.BLANK_IMG);
+      providerEl.querySelector('video')?.setAttribute('poster', constants.BLANK_IMG);
     });
 
     player.addEventListener('hls-instance', (e: Event) => {
@@ -301,7 +309,7 @@ class VideoContentSetup {
     player.addEventListener('playing', () => {
       if (!isVideoContent(content) || content.videoPlayer !== player) return;
       content.videoHasPlayed = true;
-      content.element?.classList.add('video-started');
+      this.getWakeLock();
     });
 
     player.addEventListener('error', (e: Event) => {
@@ -319,20 +327,6 @@ class VideoContentSetup {
     // Full-viewport player in the slide holder; onZoomPanUpdate mirrors
     // PhotoSwipe's native slide values onto the picture layer.
     content.slide?.holderElement?.appendChild(content.element);
-
-    // Reveal once fully opened (or shortly after, if the opening
-    // animation events don't fire, e.g. animation disabled).
-    this.maybeRevealPlayer(content);
-    window.setTimeout(() => this.maybeRevealPlayer(content, true), 1500);
-  }
-
-  /** Show the player once the viewer is fully opened (poster covers pre-playback) */
-  maybeRevealPlayer(content: VideoContent, force = false) {
-    const player = content?.videoPlayer;
-    if (!player || !isVideoContent(content)) return;
-    if (force || document.querySelector('.memories-viewer.fully-opened')) {
-      player.style.opacity = '1';
-    }
   }
 
   /**
@@ -344,7 +338,7 @@ class VideoContentSetup {
     if (content.videoHasPlayed) return this.recoverMidPlayback(content);
     if (content.videoFailedOver) return;
     if (utils.isLocalPhoto(content.data.photo)) return; // local-only
-    if (staticConfig.getSync('vod_disable')) return;
+    if (config.vod_disable) return;
 
     const player = content.videoPlayer;
     if (!player) return;
@@ -535,11 +529,10 @@ class VideoContentSetup {
 
   /** Start at the admin default quality ('-1' = original). */
   pickInitialLevel(hls: Hls) {
-    const spec = staticConfig.getSync('video_default_quality');
+    const spec = config.video_default_quality;
     if (!spec || spec === '0') return;
 
-    const Events = (hls.constructor as typeof Hls).Events;
-    hls.once(Events.MANIFEST_PARSED, () => {
+    const applyLevel = () => {
       const levels = hls.levels;
       if (!levels?.length) return;
 
@@ -558,7 +551,14 @@ class VideoContentSetup {
       } catch {
         // Player may be gone by the time the manifest parses.
       }
-    });
+    };
+
+    if (hls.levels?.length) {
+      applyLevel();
+    } else {
+      const { Events } = hls.constructor as typeof Hls;
+      hls.once(Events.MANIFEST_PARSED, applyLevel);
+    }
   }
 }
 

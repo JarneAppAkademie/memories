@@ -1,8 +1,8 @@
 <template>
-  <div class="outer" v-show="years.length > 0">
+  <div class="outer" v-show="isReady && isContent">
     <div class="inner hide-scrollbar" ref="inner">
       <div v-for="year of years" class="group" :key="year.text" @click="click(year)">
-        <XImg class="fill-block" :src="year.url" />
+        <XImgFade class="fill-block" :src="year.url" duration="700ms" />
 
         <div class="overlay top-left fill-block">
           {{ year.text }}
@@ -29,21 +29,28 @@
   </div>
 </template>
 
-<script lang="ts">
-import { defineComponent, markRaw } from 'vue';
+<script setup lang="ts">
+import { nextTick, computed, onBeforeUnmount, onMounted, ref, useTemplateRef } from 'vue';
+import { useResizeObserver } from '@vueuse/core';
 
 import NcActions from '@nextcloud/vue/components/NcActions';
 import NcActionButton from '@nextcloud/vue/components/NcActionButton';
 
-import * as utils from '@services/utils';
+import { cacheData, getCachedData } from '@services/cache';
+import { t } from '@services/l10n';
+import { config } from '@services/user-config';
+import { useRouteState } from '@services/route-state';
+import { isAbortError, useAbort } from '@services/utils/abort-vue';
+import { RenewingTimeout } from '@services/utils/renewing-timeout';
+import * as utils from '@services/utils/common';
 import * as dav from '@services/dav';
-import staticConfig from '@services/static-config';
-import type { IPhoto } from '@typings';
 
 import LeftMoveIcon from 'vue-material-design-icons/ChevronLeft.vue';
 import RightMoveIcon from 'vue-material-design-icons/ChevronRight.vue';
+import XImgFade from '@components/frame/XImgFade.vue';
 import { fetchImage } from '@components/frame/XImgCache';
-import XImg from '@components/frame/XImg.vue';
+
+import type { IPhoto } from '@typings';
 
 interface IYear {
   year: number;
@@ -53,186 +60,178 @@ interface IYear {
   text: string;
 }
 
-export default defineComponent({
-  name: 'OnThisDay',
-  components: {
-    NcActions,
-    NcActionButton,
-    LeftMoveIcon,
-    RightMoveIcon,
-    XImg,
-  },
+const emit = defineEmits<{
+  load: [];
+}>();
 
-  emits: {
-    load: () => true,
-  },
+const inner = useTemplateRef<HTMLDivElement>('inner');
 
-  data: () => ({
-    years: [] as IYear[],
-    hasRight: false,
-    hasLeft: false,
-    scrollStack: [] as number[],
-    resizeObserver: null! as ResizeObserver,
-  }),
+const years = ref<IYear[] | null>(null);
+const hasRight = ref(false);
+const hasLeft = ref(false);
+const scrollStack = ref<number[]>([]);
+const abort = useAbort();
+const prefetchTimer = new RenewingTimeout();
 
-  computed: {
-    photosPerYear(): number {
-      return staticConfig.getSync('onthisday_photos_per_year');
-    },
-  },
+useResizeObserver(inner, onScroll);
 
-  mounted() {
-    const inner = this.refs().inner!;
+useRouteState({ state: { years }, scroll: { inner } });
 
-    inner.addEventListener('scroll', this.onScroll.bind(this), {
-      passive: true,
-    });
+const isReady = computed(() => years.value !== null);
+const isContent = computed(() => !!years.value?.length);
 
-    this.resizeObserver = markRaw(new ResizeObserver(this.onScroll.bind(this)));
-    this.resizeObserver.observe(inner);
-
-    this.refreshNow();
-  },
-
-  beforeUnmount() {
-    this.resizeObserver?.disconnect();
-  },
-
-  methods: {
-    refs() {
-      return this.$refs as {
-        inner?: HTMLDivElement;
-      };
-    },
-
-    onload() {
-      this.$emit('load');
-    },
-
-    async refreshNow() {
-      // Look for cache
-      const dayIdToday = utils.dateToDayId(new Date());
-      const cacheUrl = `/onthisday/${dayIdToday}`;
-      const cache = await utils.getCachedData<IPhoto[]>(cacheUrl);
-      utils.applyAuids(cache);
-      if (cache) this.process(cache, dayIdToday);
-
-      // Network request
-      const photos = await dav.getOnThisDayRaw();
-      utils.applyAuids(photos);
-      utils.cacheData(cacheUrl, photos);
-
-      // Warm tomorrow's strip once today's is done
-      const tomorrow = new Date(Date.now() + 86400 * 1000);
-      setTimeout(() => this.prefetch(tomorrow).catch(console.warn), 5000);
-
-      // Check if exactly same as cache
-      if (cache?.length === photos.length && cache.every((p, i) => p.fileid === photos[i].fileid)) return;
-      this.process(photos, dayIdToday);
-    },
-
-    /** Cache the response and previews for another day so its first load is instant */
-    async prefetch(date: Date) {
-      const dayId = utils.dateToDayId(date);
-      const cacheUrl = `/onthisday/${dayId}`;
-      if (await utils.getCachedData(cacheUrl)) return;
-
-      const photos = await dav.getOnThisDayRaw(date);
-      utils.applyAuids(photos);
-      utils.cacheData(cacheUrl, photos);
-
-      await Promise.allSettled(this.group(photos, dayId).map((y) => fetchImage(y.url)));
-    },
-
-    async process(photos: IPhoto[], dayId: number) {
-      this.years = this.group(photos, dayId);
-
-      await this.$nextTick();
-      this.onScroll();
-      this.onload();
-    },
-
-    /** Group photos by anniversary, picking photos seeded by day so previews stay cached */
-    group(photos: IPhoto[], dayId: number): IYear[] {
-      const years: IYear[] = [];
-
-      let currentText = '';
-      let prevDayId = Number.MAX_SAFE_INTEGER;
-
-      for (const photo of photos) {
-        // Skip hidden files
-        if (!photo.dayid) continue;
-        if (photo.ishidden) continue;
-        if (photo.basename?.startsWith('.')) continue;
-
-        photo.key = `${photo.fileid}`;
-
-        // New anniversary, not calendar year (breaks at year boundary).
-        // Mirrors Timeline.vue. DateTime calls are expensive.
-        if (Math.abs(prevDayId - photo.dayid) > 30) {
-          const dateTaken = utils.dayIdToDate(photo.dayid);
-          const year = dateTaken.getUTCFullYear();
-          const text = utils.getFromNowStr(dateTaken, { padding: 10 });
-          if (text !== currentText) {
-            years.push({
-              year,
-              text,
-              url: '',
-              preview: null!,
-              photos: [],
-            });
-            currentText = text;
-          }
-        }
-        prevDayId = photo.dayid;
-
-        years[years.length - 1].photos.push(photo);
-      }
-
-      for (const year of years) {
-        const rand = utils.seededRandom(dayId * 10000 + year.year);
-        year.photos = utils.randomSubarray(year.photos, this.photosPerYear, rand);
-        year.preview = utils.randomChoice(year.photos, rand);
-        year.url = utils.getPreviewUrl({
-          photo: year.preview,
-          msize: 512,
-        });
-      }
-
-      return years;
-    },
-
-    moveLeft() {
-      const inner = this.refs().inner!;
-      inner.scrollBy(-(this.scrollStack.pop() ?? inner.clientWidth), 0);
-    },
-
-    moveRight() {
-      const inner = this.refs().inner!;
-      const innerRect = inner.getBoundingClientRect();
-      const nextChild = Array.from(inner.children)
-        .map((c) => c.getBoundingClientRect())
-        .find((rect) => rect.right > innerRect.right);
-
-      let scroll = nextChild ? nextChild.left - innerRect.left : inner.clientWidth;
-      scroll = Math.min(inner.scrollWidth - inner.scrollLeft - inner.clientWidth, scroll);
-      this.scrollStack.push(scroll);
-      inner.scrollBy(scroll, 0);
-    },
-
-    onScroll() {
-      const inner = this.refs().inner;
-      if (!inner) return;
-      this.hasLeft = inner.scrollLeft > 0;
-      this.hasRight = inner.clientWidth + inner.scrollLeft < inner.scrollWidth - 20;
-    },
-
-    click(year: IYear) {
-      const allPhotos = this.years.flatMap((y) => y.photos);
-      _m.viewer.openStatic(year.preview, allPhotos, 512);
-    },
-  },
+onMounted(() => {
+  inner.value!.addEventListener('scroll', onScroll, { passive: true });
+  void refresh();
 });
+
+onBeforeUnmount(() => prefetchTimer.clear());
+
+async function refresh(): Promise<void> {
+  const signal = abort.renew();
+
+  try {
+    // Look for cache
+    const dayIdToday = utils.dateToDayId(new Date());
+    const cacheUrl = `/onthisday/${dayIdToday}`;
+    const cache = await getCachedData<IPhoto[]>(cacheUrl, { signal });
+    signal.throwIfAborted();
+    utils.applyAuids(cache);
+    if (cache) {
+      years.value = process(cache, dayIdToday);
+      void onLoad();
+    }
+    signal.throwIfAborted();
+
+    // Network request
+    const photos = await dav.getOnThisDayRaw({ signal });
+    signal.throwIfAborted();
+    utils.applyAuids(photos);
+    cacheData(cacheUrl, photos);
+
+    // Warm tomorrow's strip once today's is done
+    const tomorrow = new Date(Date.now() + 86400 * 1000);
+    prefetchTimer.set(() => void prefetch(tomorrow, signal), 5000);
+
+    // Check if exactly same as cache
+    if (cache?.length === photos.length && cache.every((p, i) => p.fileid === photos[i].fileid)) return;
+    years.value = process(photos, dayIdToday);
+    void onLoad();
+  } catch (e) {
+    if (isAbortError(e)) return;
+    console.error('Failed to fetch On This Day:', e);
+  } finally {
+    if (!signal.aborted) {
+      years.value ??= [];
+    }
+  }
+}
+
+/** Cache the response and previews of another day so its first load is instant */
+async function prefetch(date: Date, signal: AbortSignal): Promise<void> {
+  try {
+    const dayId = utils.dateToDayId(date);
+    const cacheUrl = `/onthisday/${dayId}`;
+    if (await getCachedData(cacheUrl, { signal })) return;
+
+    const photos = await dav.getOnThisDayRaw({ now: date, signal });
+    utils.applyAuids(photos);
+    cacheData(cacheUrl, photos);
+
+    await Promise.allSettled(process(photos, dayId).map((y) => fetchImage(y.url, { signal })));
+  } catch (e) {
+    if (!isAbortError(e)) console.warn('Failed to prefetch On This Day:', e);
+  }
+}
+
+/** Group photos by anniversary, picking photos seeded by day so previews stay cached */
+function process(photos: IPhoto[], dayId: number): IYear[] {
+  const list: IYear[] = [];
+
+  let currentText = '';
+  let prevDayId = Number.MAX_SAFE_INTEGER;
+
+  for (const photo of photos) {
+    // Skip hidden files
+    if (!photo.dayid) continue;
+    if (photo.ishidden) continue;
+    if (photo.basename?.startsWith('.')) continue;
+
+    photo.key = `${photo.fileid}`;
+
+    // New anniversary, not calendar year (breaks at year boundary).
+    // Mirrors Timeline.vue. DateTime calls are expensive.
+    if (Math.abs(prevDayId - photo.dayid) > 30) {
+      const dateTaken = utils.dayIdToDate(photo.dayid);
+      const year = dateTaken.getUTCFullYear();
+      const text = utils.getFromNowStr(dateTaken, { padding: 10 });
+      if (text !== currentText) {
+        list.push({
+          year,
+          text,
+          url: '',
+          preview: null!,
+          photos: [],
+        });
+        currentText = text;
+      }
+    }
+    prevDayId = photo.dayid;
+
+    const yearObj = list[list.length - 1];
+    yearObj.photos.push(photo);
+  }
+
+  // For each year, choose photos to display and the preview
+  for (const year of list) {
+    const rand = utils.seededRandom(dayId * 10000 + year.year);
+    year.photos = utils.randomSubarray(year.photos, config.onthisday_photos_per_year, rand);
+    year.preview = utils.randomChoice(year.photos, rand);
+    year.url = utils.getPreviewUrl({
+      photo: year.preview,
+      msize: 512,
+    });
+  }
+
+  return list;
+}
+
+async function onLoad(): Promise<void> {
+  emit('load');
+  await nextTick();
+  onScroll();
+}
+
+function moveLeft() {
+  const innerVal = inner.value!;
+  innerVal.scrollBy(-(scrollStack.value.pop() ?? innerVal.clientWidth), 0);
+}
+
+function moveRight() {
+  const innerVal = inner.value!;
+  const innerRect = innerVal.getBoundingClientRect();
+  const nextChild = Array.from(innerVal.children)
+    .map((c) => c.getBoundingClientRect())
+    .find((rect) => rect.right > innerRect.right);
+
+  let scroll = nextChild ? nextChild.left - innerRect.left : innerVal.clientWidth;
+  scroll = Math.min(innerVal.scrollWidth - innerVal.scrollLeft - innerVal.clientWidth, scroll);
+  scrollStack.value.push(scroll);
+  innerVal.scrollBy(scroll, 0);
+}
+
+function onScroll() {
+  if (!inner.value) return;
+  hasLeft.value = inner.value.scrollLeft > 0;
+  hasRight.value = inner.value.clientWidth + inner.value.scrollLeft < inner.value.scrollWidth - 20;
+}
+
+function click(year: IYear) {
+  const allPhotos = years.value?.flatMap((y) => y.photos) ?? [];
+  _m.viewer.openStatic(year.preview, allPhotos, 512);
+}
+
+defineExpose({ isReady, isContent, refresh });
 </script>
 
 <style lang="scss" scoped>
@@ -307,7 +306,7 @@ $mobHeight: 165px;
     margin-right: 8px;
   }
 
-  img {
+  :deep(img) {
     cursor: inherit;
     object-fit: cover;
     border-radius: 10px;

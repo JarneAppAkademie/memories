@@ -1,81 +1,91 @@
 <template>
-  <FolderGrid v-if="show" :items="folders" />
+  <FolderGrid v-if="isReady && isContent && folders" :items="folders" />
 </template>
 
-<script lang="ts">
-import { defineComponent } from 'vue';
-
-import UserMixin from '@mixins/UserConfig';
+<script setup lang="ts">
+import { computed, ref, shallowRef, onMounted } from 'vue';
+import { useRoute } from 'vue-router';
 
 import axios from '@nextcloud/axios';
 import { getLanguage } from '@nextcloud/l10n';
 
 import FolderGrid from './FolderGrid.vue';
 
-import * as utils from '@services/utils';
+import { config } from '@services/user-config';
+import { useRouteState } from '@services/route-state';
 import { API } from '@services/API';
+import { isAbortError, useAbort } from '@services/utils/abort-vue';
+import * as utils from '@services/utils/common';
 
 import type { IFolder } from '@typings';
 
-export default defineComponent({
+defineOptions({
   name: 'FolderDynamicTopMatter',
-
-  data: () => ({
-    folders: [] as IFolder[],
-    currentFolder: '<none>',
-  }),
-
-  components: {
-    FolderGrid,
-  },
-
-  mixins: [UserMixin],
-
-  computed: {
-    show() {
-      return this.folders.length && !this.$route.query.recursive;
-    },
-  },
-
-  methods: {
-    folder(): string {
-      return utils.getFolderRoutePath(this.config.folders_path);
-    },
-
-    async refresh(): Promise<boolean> {
-      const folder = this.folder();
-
-      // Clear folders if switching to a different folder, otherwise just refresh
-      if (this.currentFolder !== folder) {
-        this.currentFolder = folder;
-        this.folders = [];
-      }
-
-      // Get subfolders URL
-      const url = API.Q(API.FOLDERS_SUB(), { folder });
-
-      // Make API call to get subfolders
-      try {
-        const data = (await axios.get<IFolder[]>(url)).data;
-        if (folder !== this.folder()) {
-          return false;
-        }
-        this.folders = data;
-      } catch (e) {
-        console.error(e);
-        return false;
-      }
-
-      // Filter out hidden folders
-      if (!this.config.show_hidden_folders) {
-        this.folders = this.folders.filter((f) => !f.name.startsWith('.') && f.previews?.length);
-      }
-
-      // Sort folders by name, case insensitive and natural
-      this.folders.sort((a, b) => a.name.localeCompare(b.name, getLanguage(), { numeric: true }));
-
-      return this.folders.length > 0;
-    },
-  },
 });
+
+const emit = defineEmits<{
+  load: [];
+}>();
+
+const route = useRoute();
+
+const folders = shallowRef<IFolder[] | null>(null);
+const currentFolder = ref('<none>');
+const abort = useAbort();
+
+useRouteState({
+  state: { folders, currentFolder },
+});
+
+const isReady = computed((): boolean => folders.value !== null);
+const isContent = computed((): boolean => !!folders.value?.length && !route.query.recursive);
+
+function folder(): string {
+  return utils.getFolderRoutePath(config.folders_path);
+}
+
+async function refresh(): Promise<void> {
+  const folderVal = folder();
+
+  // Clear folders if switching to a different folder, otherwise just refresh
+  if (currentFolder.value !== folderVal) {
+    currentFolder.value = folderVal;
+    folders.value = null;
+  }
+
+  // Create an abort signal for this request.
+  const signal = abort.renew();
+
+  // Get subfolders URL
+  const url = API.Q(API.FOLDERS_SUB(), { folder: folderVal });
+
+  // Make API call to get subfolders
+  try {
+    const data = (await axios.get<IFolder[]>(url, { signal })).data;
+    signal.throwIfAborted();
+    folders.value = data;
+  } catch (e) {
+    if (isAbortError(e)) return;
+    console.error(e);
+    return;
+  } finally {
+    if (!signal.aborted) {
+      folders.value ??= [];
+    }
+  }
+
+  // Filter out hidden folders
+  if (!config.show_hidden_folders) {
+    folders.value = folders.value.filter((f) => !f.name.startsWith('.') && f.previews?.length);
+  }
+
+  // Sort folders by name, case insensitive and natural
+  folders.value.sort((a, b) => a.name.localeCompare(b.name, getLanguage(), { numeric: true }));
+
+  emit('load');
+}
+
+onMounted(refresh);
+
+defineExpose({ isReady, isContent, refresh });
 </script>

@@ -6,7 +6,8 @@ namespace OCA\Memories\Tests\Unit;
 
 use OCA\Memories\Exif;
 use OCA\Memories\Service\VideoFrame;
-use PHPUnit\Framework\TestCase;
+use OCA\Memories\Tests\Injected;
+use OCA\Memories\Tests\TestCase;
 
 /**
  * @internal
@@ -15,6 +16,9 @@ use PHPUnit\Framework\TestCase;
  */
 final class VideoFrameTest extends TestCase
 {
+    #[Injected]
+    private Exif $exif;
+
     public function testExifPlacesFrameAfterVideo(): void
     {
         // Video at 2023-03-05 18:58:17 local, UTC+05:30
@@ -30,9 +34,9 @@ final class VideoFrameTest extends TestCase
         self::assertArrayNotHasKey('GPSLatitude', $data);
 
         // Same parse path as the indexer: local date + offset gives the epoch
-        $date = Exif::parseExifDate(['SubSecDateTimeOriginal' => "{$data['DateTimeOriginal']}.{$data['SubSecTimeOriginal']}{$data['OffsetTimeOriginal']}"]);
+        $date = $this->exif->parseExifDate(['SubSecDateTimeOriginal' => "{$data['DateTimeOriginal']}.{$data['SubSecTimeOriginal']}{$data['OffsetTimeOriginal']}"]);
         self::assertSame($exif['DateTimeEpoch'] + 62, $date->getTimestamp());
-        self::assertSame($local + 62, Exif::forgetTimezone($date)->getTimestamp());
+        self::assertSame($local + 62, $this->exif->forgetTimezone($date)->getTimestamp());
     }
 
     public function testExifNegativeOffsetAndGps(): void

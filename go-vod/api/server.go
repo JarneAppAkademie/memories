@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
-	"sync"
+	"syscall"
 	"time"
 
 	"github.com/pulsejet/memories/go-vod/config"
@@ -19,7 +21,6 @@ import (
 
 type Server struct {
 	cfg      *config.Config
-	cfgMu    sync.RWMutex
 	server   *http.Server
 	reg      *core.Registry
 	idle     chan core.IdleEvent
@@ -29,7 +30,6 @@ type Server struct {
 func NewServer(cfg *config.Config) *Server {
 	os.RemoveAll(cfg.TempDir)
 	os.MkdirAll(cfg.TempDir, 0755)
-	os.MkdirAll(cfg.ResolvedCacheDir(), 0755)
 
 	s := &Server{cfg: cfg, idle: make(chan core.IdleEvent)}
 	s.reg = core.NewRegistry(cfg, s.idle)
@@ -40,52 +40,19 @@ func (s *Server) routes() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)
 	mux.HandleFunc("POST /vod", s.handleVod)
-	mux.HandleFunc("POST /config", s.handleConfig)
-	mux.HandleFunc("POST /create", s.handleCreate)
 	return mux
-}
-
-func (s *Server) configured() bool {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg.Configured
-}
-
-func (s *Server) chunkSize() int {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg.ChunkSize
-}
-
-func (s *Server) tempDir() string {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg.TempDir
-}
-
-func (s *Server) maxUpload() int64 {
-	s.cfgMu.RLock()
-	defer s.cfgMu.RUnlock()
-	return s.cfg.MaxUploadSize
-}
-
-// VodRequest is the envelope for every file request from PHP. The cache
-// is keyed by FileID; Etag is stored in every plan and a mismatch evicts
-// the file. Query carries the "?..." passthrough baked into playlists.
-type VodRequest struct {
-	Client  string `json:"client"`
-	FileID  int64  `json:"fileid"`
-	Etag    string `json:"etag"`
-	Path    string `json:"path"`
-	Profile string `json:"profile"`
-	Query   string `json:"query"`
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	status, latencyMs := s.describeStatus()
+	if status != "healthy" {
+		w.WriteHeader(http.StatusInternalServerError)
+	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"status":  "ok",
-		"version": s.cfg.Version,
+		"status":    status,
+		"version":   s.cfg.Version,
+		"latencyMs": latencyMs,
 	})
 }
 
@@ -106,8 +73,13 @@ func (s *Server) handleVod(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	if req.Client == "" || req.Path == "" || req.Profile == "" {
+	if req.Client == "" || req.FileID <= 0 || req.Profile == "" {
 		log.Println("Invalid vod request", req.Profile)
+		w.WriteHeader(http.StatusBadRequest)
+		return
+	}
+	if err := req.TConfig.Validate(); err != nil {
+		log.Println("Invalid vod config", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
@@ -117,24 +89,9 @@ func (s *Server) handleVod(w http.ResponseWriter, r *http.Request) {
 func (s *Server) serve(w http.ResponseWriter, r *http.Request, req VodRequest) {
 	leaf := req.Profile
 
-	if leaf == "test" {
-		w.Header().Set("Content-Type", "application/json")
-
-		size := 0
-		if info, err := os.Stat(req.Path); err == nil {
-			size = int(info.Size())
-		}
-
-		json.NewEncoder(w).Encode(map[string]any{
-			"version": s.cfg.Version,
-			"size":    size,
-		})
-		return
-	}
-
-	if !s.configured() {
-		w.WriteHeader(http.StatusServiceUnavailable)
-		return
+	fileURL := s.cfg.FileURL(req.FileID)
+	if req.Query.Liveid != "" {
+		fileURL = s.cfg.LiveURL(req.FileID, req.Query.Liveid)
 	}
 
 	if !validProfile(leaf) {
@@ -142,16 +99,22 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, req VodRequest) {
 		return
 	}
 
-	manager, err := s.reg.GetOrCreate(req.Path, req.Client, req.FileID, req.Etag)
+	manager, err := s.reg.GetOrCreate(core.ManagerParams{
+		URL:            fileURL,
+		StreamID:       req.Client,
+		FileID:         req.FileID,
+		Etag:           req.Etag,
+		ServiceToken:   req.ServiceToken,
+		PlayableCodecs: core.ParseCodecs(req.Query.Codecs),
+		TConfig:        req.TConfig,
+		UsesTemp:       req.Query.Liveid != "",
+	})
 	if err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
 
-	query := req.Query
-	if query != "" && !strings.HasPrefix(query, "?") {
-		query = "?" + query
-	}
+	query := req.Query.Encode()
 	switch {
 	case leaf == "ignore":
 		// Warm up the manager without serving anything
@@ -168,7 +131,7 @@ func (s *Server) serve(w http.ResponseWriter, r *http.Request, req VodRequest) {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
-		body, err := VariantPlaylist(manager, quality, s.chunkSize(), query)
+		body, err := VariantPlaylist(manager, req.TConfig, quality, query)
 		if errors.Is(err, core.ErrCopyPending) {
 			w.WriteHeader(http.StatusConflict)
 			return
@@ -211,63 +174,33 @@ func validProfile(leaf string) bool {
 	return false
 }
 
-func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Content-Type", "application/json")
-	body, err := io.ReadAll(r.Body)
+// describeStatus probes Nextcloud reachability via the public describe
+// endpoint. "healthy" on 200, otherwise the error.
+// It also returns the describe round-trip latency in milliseconds.
+func (s *Server) describeStatus() (string, int64) {
+	start := time.Now()
+	elapsedMs := func() int64 { return time.Since(start).Milliseconds() }
+
+	req, err := http.NewRequest("GET", s.cfg.DescribeURL(), nil)
 	if err != nil {
-		log.Println("Error reading body", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		log.Println("Error creating describe request", err)
+		return err.Error(), elapsedMs()
 	}
 
-	s.cfgMu.Lock()
-	defer s.cfgMu.Unlock()
-
-	next := *s.cfg
-	if err := json.Unmarshal(body, &next); err != nil {
-		log.Println("Error unmarshaling config", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-	if v, ok := os.LookupEnv("CACHE_DIR"); ok && v != "" {
-		next.CacheDir = v
-	}
-	if err := next.Validate(); err != nil {
-		log.Println("Error validating config", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
-	}
-
-	next.Configured = true
-	*s.cfg = next
-	os.MkdirAll(next.ResolvedCacheDir(), 0755)
-	log.Printf("%+v\n", s.cfg)
-}
-
-func (s *Server) handleCreate(w http.ResponseWriter, r *http.Request) {
-	file, err := os.CreateTemp(s.tempDir(), "govod-temp-")
+	client := &http.Client{Timeout: 2 * time.Second}
+	res, err := client.Do(req)
 	if err != nil {
-		log.Println("Error creating temp file", err)
-		w.WriteHeader(http.StatusInternalServerError)
-		return
+		log.Println("Error testing describe URL", err)
+		return err.Error(), elapsedMs()
 	}
-	defer file.Close()
-
-	if _, err := io.Copy(file, http.MaxBytesReader(w, r.Body, s.maxUpload())); err != nil {
-		file.Close()
-		os.Remove(file.Name())
-		if _, ok := errors.AsType[*http.MaxBytesError](err); ok {
-			log.Println("Upload exceeds size limit", file.Name())
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-		} else {
-			log.Println("Error writing to temp file", err)
-			w.WriteHeader(http.StatusInternalServerError)
-		}
-		return
+	defer res.Body.Close()
+	io.Copy(io.Discard, res.Body)
+	if res.StatusCode != http.StatusOK {
+		err := fmt.Sprintf("unexpected status %d", res.StatusCode)
+		log.Println("Describe URL check failed:", err)
+		return err, elapsedMs()
 	}
-
-	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(map[string]string{"path": file.Name()})
+	return "healthy", elapsedMs()
 }
 
 func (s *Server) versionOk(w http.ResponseWriter, r *http.Request) bool {
@@ -287,6 +220,15 @@ func (s *Server) versionOk(w http.ResponseWriter, r *http.Request) bool {
 
 func (s *Server) Start() int {
 	log.Println("Starting go-vod " + s.cfg.Version + " on " + s.cfg.Bind)
+
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sig)
+	go func() {
+		<-sig
+		s.Close()
+	}()
+
 	s.server = &http.Server{Addr: s.cfg.Bind, Handler: s.routes()}
 
 	go func() {

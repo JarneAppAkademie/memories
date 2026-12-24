@@ -1,5 +1,5 @@
 import { API } from '@services/API';
-import { getPreviewUrl } from '@services/utils';
+import { getPreviewUrl } from '@services/utils/common';
 
 import type { IAlbum, ICluster, IFace, IPhoto, IPlace, ITag } from '@typings';
 
@@ -50,7 +50,7 @@ export function getClusterPreview(cluster: ICluster, size = 512) {
 /**
  * Get the target route name and params for the cluster
  * @param cluster Cluster object
- * @returns {string} The target route name and params for the cluster
+ * @returns The target route name and params for the cluster
  */
 export function getClusterLinkTarget(cluster: ICluster) {
   if (clusterIs.album(cluster)) {

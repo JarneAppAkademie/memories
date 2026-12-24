@@ -2,6 +2,9 @@ import { ref } from 'vue';
 
 import { dayIdToDate } from '@services/utils/date';
 
+import { routes } from '@services/router';
+
+import type { RouteLocationNormalized } from 'vue-router';
 import type { IDay } from '@typings';
 
 export interface IYearCount {
@@ -13,9 +16,9 @@ export interface IYearCount {
 export const timelineYears = ref<IYearCount[]>([]);
 
 /** Year filter of the main timeline (?year=YYYY), or null */
-export function routeYear(): number | null {
-  if (_m.route.name !== _m.routes.Base.name) return null;
-  const year = Number(_m.route.query.year);
+export function routeYear(route: RouteLocationNormalized): number | null {
+  if (route.name !== routes.Base.name) return null;
+  const year = Number(route.query.year);
   return Number.isInteger(year) && year > 0 ? year : null;
 }
 
@@ -33,12 +36,4 @@ export function countYears(days: IDay[]): IYearCount[] {
 /** Keep only the days within the given year */
 export function filterDaysByYear(days: IDay[], year: number): IDay[] {
   return days.filter((day) => dayIdToDate(day.dayid).getUTCFullYear() === year);
-}
-
-/** Open the year view, or the full timeline for null */
-export function openYear(year: number | null) {
-  const query = { ...(_m.route.query ?? {}) };
-  if (year) query.year = String(year);
-  else delete query.year;
-  return _m.router.push({ name: _m.routes.Base.name, query, hash: '' });
 }

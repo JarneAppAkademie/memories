@@ -20,6 +20,7 @@ Very important.
   - Message looks like: `<type>(<scope>): <imperative description>`.
   - Types like fix, feat, chore, test, etc.
   - Include few lines of description.
+  - Include refs to issues / PRs like Closes #... or Fixes #...
 
 ## Git
 - Always work on `development`; keep it checked out locally.
@@ -28,14 +29,15 @@ Very important.
 - Never force-push unless explicitly asked.
 
 ## Fork (overrides Git and Release Flow)
-- Personal fork of `pulsejet/memories`; `origin` is the fork, no `upstream` remote.
-- All work on `fork-9.0.1` (v9.0.1 + fork commits); there is no `development`.
-- `master` mirrors upstream; never commit fork work there.
+- Personal fork of `pulsejet/memories`; `origin` is the fork, `upstream` is pulsejet.
+- All work on `fork-9.0.1`, never on `master`; there is no `development`.
+- `master` mirrors upstream; merge it into `fork-9.0.1` to update (last: 9.1.0-alpha.2).
 - Version is pinned to `99.x` in info.xml and package.json.
   - Stops Nextcloud AIO app updates from overwriting the fork.
-  - Upstream fixes no longer arrive; cherry-pick security fixes from `master`.
+  - Bump it when upstream adds migrations; they only run on a version change.
+  - Upstream fixes no longer arrive on their own.
 - Deploy: push, then on the NAS `git pull && sudo scripts/deploy-aio.sh`.
-- No PHP, Go or Docker locally; phpunit and go tests only run on the NAS.
+- No PHP, Go or Docker locally; phpunit, psalm and go tests only run on the NAS.
 - Fork additions: year view, grid zoom, select in viewer, album favorites
   (`Image#favorite`), video frames (`Video#frame`, `Service/VideoFrame`), VA-API VBR,
   resumable zip downloads (`Service/ResumableZip`).
@@ -47,7 +49,8 @@ Very important.
 - Verify versions in info.xml and package.json are committed (`git show HEAD:...`).
 - On master: `git fetch origin`, check in sync with origin/master and development. Dirty tree OK if tag targets clean HEAD.
 - `git tag vX.X.X`, `git push origin vX.X.X`. Check tag absent first, `ls-remote` after.
-- `gh release create <tag> --generate-notes --notes <CHANGELOG-URL> --notes-start-tag <prev-stable> --verify-tag`, plus `--prerelease` for alpha/beta/rc.
+- Push branches before tagging/releasing; push only the new tag, never `--tags` (publishes stale local tags).
+- `gh release create <tag> --title <tag> --generate-notes --notes <CHANGELOG-URL> --notes-start-tag <prev-stable> --verify-tag`, plus `--prerelease` for alpha/beta/rc.
   - `--notes` prepends changelog pointer to auto notes.
   - `--notes-start-tag` must be last stable (auto picks newest tag by date, e.g. go-vod/*).
   - Fix wrong base via `gh api .../generate-notes -f previous_tag_name=<prev>` + `gh release edit --notes-file`.

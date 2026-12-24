@@ -44,6 +44,9 @@ type Stream struct {
 
 	coder *exec.Cmd
 
+	tonemapOnce sync.Once
+	vaapiOpenCL bool
+
 	inactive int
 	stop     chan bool
 }
@@ -142,16 +145,26 @@ func (s *Stream) ServeChunk(w http.ResponseWriter, id int) error {
 }
 
 func (s *Stream) ServeFullVideo(w http.ResponseWriter, r *http.Request) error {
-	args := ffmpeg.MP4Args(s.spec(0, false))
+	if (s.quality == QUALITY_MAX || s.quality == QUALITY_DIRECT) &&
+		IsCodecPlayable(s.m.probe.CodecName, s.m.playableCodecs) {
+		// Already on disk, serve temp file directly.
+		if s.m.usesTemp {
+			log.Printf("%s-%s: serving temp file directly", s.m.id, s.quality)
+			w.Header().Set("Content-Type", "video/mp4")
+			http.ServeFile(w, r, s.m.ffmpegInput())
+			return nil
+		}
 
-	if s.m.probe.CodecName == CODEC_H264 && s.quality == QUALITY_MAX {
-		// try to just send the original file
-		http.ServeFile(w, r, s.m.path)
+		// Full quality in a playable codec - signal PHP to download directly.
+		log.Printf("%s-%s: playable, signalling direct stream", s.m.id, s.quality)
+		w.Header().Set(StreamOriginalHeader, "1")
+		w.WriteHeader(http.StatusNoContent)
 		return nil
 	}
+	args := ffmpeg.MP4Args(s.transcodeSpec(0, false))
 
 	coder := exec.Command(s.c.FFmpeg, args...)
-	log.Printf("%s-%s: %s", s.m.id, s.quality, strings.Join(coder.Args[:], " "))
+	log.Printf("%s-%s: %s", s.m.id, s.quality, strings.Join(ffmpeg.RedactArgs(coder.Args), " "))
 
 	cmdStdOut, err := coder.StdoutPipe()
 	if err != nil {
@@ -305,32 +318,34 @@ func (s *Stream) spec(startAt float64, isHls bool) ffmpeg.Spec {
 	_, grid := s.m.CopySegments()
 	return ffmpeg.Spec{
 		Bin:     s.c.FFmpeg,
-		Input:   s.m.path,
+		Input:   s.m.ffmpegInput(),
+		Headers: s.m.inputHeaders(),
 		StartAt: startAt,
 		HLS:     isHls,
 
 		Quality:   s.quality,
 		Width:     s.width,
 		Height:    s.height,
-		QF:        s.c.QF,
+		QF:        s.m.tc.QF,
 		Bitrate:   s.bitrate,
 		FrameRate: s.m.probe.FrameRate,
 		Rotation:  s.m.probe.Rotation,
 		HDR:       s.m.probe.HDR,
+		BitDepth:  s.m.probe.BitDepth,
 		Audio:     s.m.probe.Audio,
-		ChunkSize: s.c.ChunkSize,
+		ChunkSize: s.m.tc.ChunkSize,
 		Copy:      s.quality == QUALITY_DIRECT && (!isHls || grid),
 
-		VAAPI:           s.c.VAAPI,
-		VAAPILowPower:   s.c.VAAPILowPower,
-		VAAPIDevice:     s.c.VAAPIDevice,
-		NVENC:           s.c.NVENC,
-		NVENCTemporalAQ: s.c.NVENCTemporalAQ,
-		NVENCScale:      s.c.NVENCScale,
+		VAAPI:           s.m.tc.VAAPI,
+		VAAPILowPower:   s.m.tc.VAAPILowPower,
+		VAAPIDevice:     s.m.tc.VAAPIDevice,
+		NVENC:           s.m.tc.NVENC,
+		NVENCTemporalAQ: s.m.tc.NVENCTemporalAQ,
+		NVENCScale:      s.m.tc.NVENCScale,
 
-		UseTranspose:     s.c.UseTranspose,
-		ForceSwTranspose: s.c.ForceSwTranspose,
-		UseGopSize:       s.c.UseGopSize,
+		UseTranspose:     s.m.tc.UseTranspose,
+		ForceSwTranspose: s.m.tc.ForceSwTranspose,
+		UseGopSize:       s.m.tc.UseGopSize,
 	}
 }
 
@@ -351,16 +366,16 @@ func (s *Stream) transcode(startId int) {
 		// Start one frame before.
 		// This ensures that the keyframes are aligned.
 		startNumber = startId - 1
-		startAt = float64(startNumber * s.c.ChunkSize)
+		startAt = float64(startNumber * s.m.tc.ChunkSize)
 	}
 
-	args := ffmpeg.SegmentArgs(s.spec(startAt, true), startNumber, s.getTsPath(-1))
+	args := ffmpeg.SegmentArgs(s.transcodeSpec(startAt, true), startNumber, s.getTsPath(-1))
 
 	// Start the process
 	s.coder = exec.Command(s.c.FFmpeg, args...)
 
 	// Log command, quoting the args as needed
-	log.Printf("%s-%s: %s", s.m.id, s.quality, ffmpeg.QuoteForLog(s.coder.Args))
+	log.Printf("%s-%s: %s", s.m.id, s.quality, ffmpeg.QuoteForLog(ffmpeg.RedactArgs(s.coder.Args)))
 
 	cmdStdOut, err := s.coder.StdoutPipe()
 	if err != nil {

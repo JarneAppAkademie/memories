@@ -23,24 +23,54 @@ declare(strict_types=1);
 
 namespace OCA\Memories\Controller;
 
+use OC\Preview\PreviewService;
 use OCA\Memories\AppInfo\Application;
 use OCA\Memories\Db\AlbumsQuery;
+use OCA\Memories\Db\FsManager;
+use OCA\Memories\Db\TimelineQuery;
 use OCA\Memories\Exceptions;
 use OCA\Memories\Exif;
 use OCA\Memories\Service;
+use OCA\Memories\Service\Index;
+use OCA\Memories\Settings\SystemConfig;
 use OCA\Memories\Util;
+use OCP\AppFramework\ApiController;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\IPreview;
+use OCP\IRequest;
 use OCP\ITagManager;
 use OCP\ITags;
+use OCP\IUserSession;
+use OCP\SystemTag\ISystemTagManager;
+use OCP\SystemTag\ISystemTagObjectMapper;
 
 const IMAGICK_SAFE = '/^image\/(x-)?(png|jpeg|gif|bmp|tiff|webp|hei(f|c)|avif|dcraw)$/';
 
-final class ImageController extends GenericApiController
+final class ImageController extends ApiController
 {
+    public function __construct(
+        IRequest $request,
+        protected FsManager $fs,
+        protected TimelineQuery $tq,
+        protected IUserSession $userSession,
+        protected IPreview $preview,
+        protected PreviewService $previewService,
+        protected ISystemTagObjectMapper $tagObjectMapper,
+        protected ISystemTagManager $tagManager,
+        protected Exif $exif,
+        protected SystemConfig $systemConfig,
+        protected Util $util,
+        protected Index $index,
+        protected ITagManager $userTagManager,
+        protected AlbumsQuery $albumsQuery,
+    ) {
+        parent::__construct(Application::APPNAME, $request);
+    }
+
     /**
      * Get preview of image.
      *
@@ -56,7 +86,7 @@ final class ImageController extends GenericApiController
         bool $a = false,
         string $mode = 'fill',
     ): Http\Response {
-        return Util::guardEx(function () use ($id, $x, $y, $a, $mode) {
+        return $this->util->guardEx(function () use ($id, $x, $y, $a, $mode) {
             if (-1 === $id || 0 === $x || 0 === $y) {
                 throw Exceptions::MissingParameter('id, x, y');
             }
@@ -65,7 +95,7 @@ final class ImageController extends GenericApiController
             $file = $this->fs->getUserFile($id);
 
             try {
-                $preview = \OC::$server->get(\OCP\IPreview::class)
+                $preview = $this->preview
                     ->getPreview($file, $x, $y, !$a, $mode)
                 ;
             } catch (\OCP\Files\NotFoundException $e) {
@@ -100,7 +130,7 @@ final class ImageController extends GenericApiController
     #[PublicPage]
     public function multipreview(array $files): Http\Response
     {
-        return Util::guardExDirect(function (Http\IOutput $out) use ($files) {
+        return $this->util->guardExDirect(function (Http\IOutput $out) use ($files): void {
             // Filter files with valid parameters
             $files = array_filter($files, static function (array $file) {
                 return isset($file['reqid'], $file['fileid'], $file['x'], $file['y'], $file['a'])
@@ -117,11 +147,8 @@ final class ImageController extends GenericApiController
                 return $aArea <=> $bArea;
             });
 
-            $previewManager = \OC::$server->get(\OCP\IPreview::class);
-            $previewService = \OC::$server->get(\OC\Preview\PreviewService::class);
-
             $requestedFileIds = array_map(static fn ($bodyFile) => (int) $bodyFile['fileid'], $files);
-            $availablePreviews = $previewService->getAvailablePreviews($requestedFileIds);
+            $availablePreviews = $this->previewService->getAvailablePreviews($requestedFileIds);
 
             // stream the response
             $out->setHeader('Content-Type: application/octet-stream');
@@ -149,7 +176,7 @@ final class ImageController extends GenericApiController
 
                     // Add this preview to the response
                     $file = $this->fs->getUserFile($fileid);
-                    $preview = $previewManager->getPreview($file, $x, $y, !$a, \OCP\IPreview::MODE_FILL);
+                    $preview = $this->preview->getPreview($file, $x, $y, !$a, \OCP\IPreview::MODE_FILL);
                     $content = $preview->getContent();
                     if (empty($content)) {
                         continue;
@@ -184,8 +211,6 @@ final class ImageController extends GenericApiController
 
     /**
      * Get EXIF info for an image with file id.
-     *
-     * @param string fileid
      */
     #[NoAdminRequired]
     #[PublicPage]
@@ -196,7 +221,7 @@ final class ImageController extends GenericApiController
         bool $tags = false,
         string $clusters = '',
     ): Http\Response {
-        return Util::guardEx(function () use ($id, $basic, $current, $tags, $clusters) {
+        return $this->util->guardEx(function () use ($id, $basic, $current, $tags, $clusters) {
             $file = $this->fs->getUserFile($id);
 
             // Get the image info
@@ -234,7 +259,15 @@ final class ImageController extends GenericApiController
                 // "/admin/files/Photos/Camera/20230821_135017.jpg" => "/Photos/..."
                 $parts = explode('/', $file->getPath());
                 if (\count($parts) > 3 && 'files' === $parts[2] && $parts[1] === $user->getUID()) {
-                    $info['filename'] = '/'.implode('/', \array_slice($parts, 3));
+                    $filename = '/'.implode('/', \array_slice($parts, 3));
+                    $info['filename'] = $filename;
+
+                    try {
+                        $timelinePaths = $this->systemConfig->getTimelinePaths($user->getUID());
+                        $info['intimeline'] = Util::matchesAnyPrefix($filename, $timelinePaths);
+                    } catch (\Throwable) {
+                        // ignore errors, assume not in timeline
+                    }
                 }
 
                 // Get list of tags for this file
@@ -244,14 +277,14 @@ final class ImageController extends GenericApiController
 
                 // Get latest exif data if requested
                 if ($current) {
-                    $info['current'] = Exif::getExifFromFile($file);
+                    $info['current'] = $this->exif->getExifFromFile($file);
                 }
 
                 // Get clusters for this file
                 if ($clusters) {
                     $clist = [];
                     foreach (explode(',', $clusters) as $type) {
-                        $backend = \OC::$server->get(\OCA\Memories\ClustersBackend\Manager::class)->get($type);
+                        $backend = \OCA\Memories\ClustersBackend\Manager::get($type);
                         if ($backend->isEnabled()) {
                             $clist[$type] = $backend->getClusters($id);
                         }
@@ -278,17 +311,17 @@ final class ImageController extends GenericApiController
     #[PublicPage]
     public function setExif(int $id, array $raw): Http\Response
     {
-        return Util::guardEx(function () use ($id, $raw) {
+        return $this->util->guardEx(function () use ($id, $raw) {
             $file = $this->fs->getUserFile($id);
 
             // Check if user has permissions
-            if (!$file->isUpdateable() || Util::isEncryptionEnabled()) {
+            if (!$file->isUpdateable() || $this->systemConfig->isEncryptionEnabled()) {
                 throw Exceptions::ForbiddenFileUpdate($file->getName());
             }
 
             // Check if allowed to edit file
             $mime = $file->getMimeType();
-            if (!\in_array($mime, Exif::allowedEditMimetypes(), true)) {
+            if (!\in_array($mime, $this->exif->allowedEditMimetypes(), true)) {
                 $name = $file->getName();
 
                 throw Exceptions::Forbidden("Cannot edit file {$name} (blacklisted type {$mime})");
@@ -307,7 +340,7 @@ final class ImageController extends GenericApiController
             }
 
             // Set the exif data
-            Exif::setFileExif($file, $raw);
+            $this->exif->setFileExif($file, $raw);
 
             // If rotation changed then update the previews
             if ($raw['Orientation'] ?? false) {
@@ -319,24 +352,40 @@ final class ImageController extends GenericApiController
     }
 
     /**
+     * Force reindex a single file (supports logged-in users only).
+     */
+    #[NoAdminRequired]
+    public function reindex(int $id): Http\Response
+    {
+        return $this->util->guardEx(function () use ($id) {
+            $file = $this->fs->getUserFile($id);
+            if (!$file->isUpdateable()) {
+                throw Exceptions::ForbiddenFileUpdate($file->getName());
+            }
+
+            $this->index->indexFile($file, failSkip: true, force: true);
+
+            return new JSONResponse(
+                ['indexed' => true],
+                Http::STATUS_OK,
+            );
+        });
+    }
+
+    /**
      * Set the favorite state of a file for the current user.
      * Unlike WebDAV, this also works for album files owned by others.
      */
     #[NoAdminRequired]
     public function favorite(int $id, bool $favorite): Http\Response
     {
-        return Util::guardEx(function () use ($id, $favorite) {
-            if (!Util::isLoggedIn()) {
-                throw Exceptions::NotLoggedIn();
-            }
+        return $this->util->guardEx(function () use ($id, $favorite) {
+            $tagger = $this->userTagManager->load('files') ?? throw Exceptions::NotLoggedIn();
 
             // Check albums first: a miss in the user's folder sets up all their mounts
-            $file = $this->fs->getAlbumFile($id) ?? $this->fs->getUserFile($id);
-
-            $tagger = \OCP\Server::get(ITagManager::class)->load('files');
-            if (null === $tagger) {
-                throw Exceptions::NotLoggedIn();
-            }
+            $file = $this->fs->getAlbumFile($id)
+                ?? $this->fs->getUserFolderFile($id)
+                ?? throw Exceptions::NotFoundFile($id);
 
             $tags = $tagger->getTagsForObjects([$id]);
             $current = \is_array($tags) && \in_array(ITags::TAG_FAVORITE, $tags[$id] ?? [], true);
@@ -363,28 +412,29 @@ final class ImageController extends GenericApiController
     #[NoAdminRequired]
     public function album(int $id, string $album): Http\Response
     {
-        return Util::guardEx(function () use ($id, $album) {
-            $uid = Util::getUID();
-            if (!Util::albumsIsEnabled()) {
+        return $this->util->guardEx(function () use ($id, $album) {
+            $uid = $this->util->getUID();
+            if (!$this->systemConfig->albumsIsEnabled()) {
                 throw Exceptions::NotEnabled('Photos');
             }
 
-            $albums = \OCP\Server::get(AlbumsQuery::class);
-            $target = $albums->getIfAllowed($uid, $album);
+            $target = $this->albumsQuery->getIfAllowed($uid, $album);
             $albumId = (int) ($target['album_id'] ?? 0);
-            if (!$target || ($target['user'] !== $uid && !$albums->userIsCollaborator($uid, $albumId))) {
+            if (!$target || ($target['user'] !== $uid && !$this->albumsQuery->userIsCollaborator($uid, $albumId))) {
                 throw Exceptions::NotFound("album {$album}");
             }
 
             // Check albums first: a miss in the user's folder sets up all their mounts
-            $file = $this->fs->getAlbumFile($id) ?? $this->fs->getUserFile($id);
+            $file = $this->fs->getAlbumFile($id)
+                ?? $this->fs->getUserFolderFile($id)
+                ?? throw Exceptions::NotFoundFile($id);
             if (!preg_match('/^(image|video)\//', $file->getMimetype())) {
                 throw Exceptions::BadRequest("{$file->getName()} is not a photo or video");
             }
 
             $owner = $file->getOwner()?->getUID() ?? throw Exceptions::NotFoundFile($id);
-            if (!$albums->hasFile($albumId, $id)) {
-                $albums->addFile($albumId, $id, $owner);
+            if (!$this->albumsQuery->hasFile($albumId, $id)) {
+                $this->albumsQuery->addFile($albumId, $id, $owner);
             }
 
             return new JSONResponse([], Http::STATUS_OK);
@@ -393,7 +443,7 @@ final class ImageController extends GenericApiController
 
     /**
      * Get a full resolution decodable image for editing from a file.
-     * The returned image may be png / webp / jpeg / gif.
+     * The returned image may be png / webp / avif / jpeg / gif.
      * These formats are supported by all browsers.
      */
     #[NoAdminRequired]
@@ -401,7 +451,7 @@ final class ImageController extends GenericApiController
     #[PublicPage]
     public function decodable(string $id): Http\Response
     {
-        return Util::guardEx(function () use ($id) {
+        return $this->util->guardEx(function () use ($id) {
             $file = $this->fs->getUserFile((int) $id);
 
             // Check if valid image
@@ -410,20 +460,31 @@ final class ImageController extends GenericApiController
                 throw Exceptions::Forbidden('Not an image');
             }
 
-            /** @var string Blob of image */
-            $blob = $file->getContent();
+            // Skip conversion and streaming if the client already has this version
+            $etag = $file->getEtag();
+            if (trim(trim($this->request->getHeader('If-None-Match')), '"') === $etag) {
+                $response = new Http\Response(Http::STATUS_NOT_MODIFIED);
+                $response->setETag($etag);
 
-            /** @var string Name of file */
-            $name = $file->getName();
-
-            // Convert image to JPEG if required
-            if (!preg_match('/^image\/(png|webp|jpeg|gif)$/', $mimetype)) {
-                [$blob, $mimetype] = $this->getImageJPEG($blob, $mimetype);
-                $name .= '.jpg';
+                return $response;
             }
 
+            // Stream directly if browser-decodable to avoid buffering into PHP
+            if (preg_match('/^image\/(png|webp|avif|jpeg|gif)$/', $mimetype)) {
+                $response = new Http\FileDisplayResponse($file, Http::STATUS_OK, ['Content-Type' => $mimetype]);
+                $response->cacheFor(3600 * 24, false, false);
+
+                return $response;
+            }
+
+            // Convert image to JPEG (reads from local path to avoid buffering into PHP)
+            $path = $file->getStorage()->getLocalFile($file->getInternalPath());
+            [$blob, $mimetype] = $this->getImageJPEG($path, $mimetype);
+
             // Return the image
-            $response = new Http\DataDownloadResponse($blob, $name, $mimetype);
+            $response = new Http\DataDownloadResponse($blob, $file->getName().'.jpg', $mimetype);
+            $response->setETag($etag);
+            $response->setLastModified((new \DateTime())->setTimestamp($file->getMTime()));
             $response->cacheFor(3600 * 24, false, false);
 
             return $response;
@@ -441,7 +502,7 @@ final class ImageController extends GenericApiController
         string $extension,
         array $state,
     ): Http\Response {
-        return Util::guardEx(function () use ($id, $name, $width, $height, $quality, $extension, $state) {
+        return $this->util->guardEx(function () use ($id, $name, $width, $height, $quality, $extension, $state) {
             // Get the file
             $file = $this->fs->getUserFile($id);
 
@@ -466,8 +527,9 @@ final class ImageController extends GenericApiController
                 throw Exceptions::ForbiddenFileUpdate($name);
             }
 
-            // Read the image
-            $image = self::getImagick($file->getContent());
+            // Read the image from the local path to avoid buffering into PHP
+            $path = $file->getStorage()->getLocalFile($file->getInternalPath());
+            $image = self::getImagick($path);
 
             // Due to a bug in filerobot, the provided width and height may be swapped
             // 1. If the user does not rotate the image, we're fine
@@ -511,7 +573,7 @@ final class ImageController extends GenericApiController
             }
 
             // Make sure the preview is updated
-            \OC::$server->get(\OCP\IPreview::class)->getPreview($file);
+            $this->preview->getPreview($file);
 
             return $this->info($file->getId(), true);
         });
@@ -524,7 +586,7 @@ final class ImageController extends GenericApiController
     #[PublicPage]
     public function deleteFile(int $id): Http\Response
     {
-        return Util::guardEx(function () use ($id) {
+        return $this->util->guardEx(function () use ($id) {
             // Get the file
             $file = $this->fs->getUserFile($id);
 
@@ -541,21 +603,21 @@ final class ImageController extends GenericApiController
     }
 
     /**
-     * Given a blob of image data, return a JPEG blob.
+     * Given an image file, return a JPEG blob.
      *
-     * @param string $blob     Blob of image data in any format
+     * @param string $path     Local filesystem path of the image
      * @param string $mimetype Mimetype of image data
      *
      * @return string[] [blob, mimetype]
      *
      * @psalm-return list{string, string}
      */
-    private function getImageJPEG($blob, $mimetype): array
+    private function getImageJPEG(string $path, $mimetype): array
     {
         // TODO: Use imaginary if available (once HEIC isn't broken)
 
-        // Get an instance of Imagick
-        $image = self::getImagick($blob);
+        // Read from the local path to avoid buffering the file into PHP
+        $image = self::getImagick($path);
 
         // Convert to JPEG
         try {
@@ -581,16 +643,15 @@ final class ImageController extends GenericApiController
     private function getTags(int $fileId): array
     {
         // Make sure tags are enabled
-        if (!Util::tagsIsEnabled()) {
+        if (!$this->systemConfig->tagsIsEnabled()) {
             return [];
         }
 
         // Get the tag ids for this file
-        $objectMapper = \OC::$server->get(\OCP\SystemTag\ISystemTagObjectMapper::class);
-        $tagIds = $objectMapper->getTagIdsForObjects([(string) $fileId], 'files')[(string) $fileId];
+        $tagIds = $this->tagObjectMapper->getTagIdsForObjects([(string) $fileId], 'files')[(string) $fileId];
 
         // Get all matching tag objects
-        $tags = \OC::$server->get(\OCP\SystemTag\ISystemTagManager::class)->getTagsByIds($tagIds);
+        $tags = $this->tagManager->getTagsByIds($tagIds);
 
         // Filter out the tags that are not user visible
         $visible = array_filter($tags, static fn ($t) => $t->isUserVisible());
@@ -607,30 +668,27 @@ final class ImageController extends GenericApiController
     private function refreshPreviews(\OCP\Files\File $file): void
     {
         try {
-            $previewService = \OC::$server->get(\OC\Preview\PreviewService::class);
-
             // Delete all available previews
             $fileId = $file->getId();
-            foreach ($previewService->getAvailablePreviewsForFile($fileId) as $preview) {
-                $previewService->deletePreview($preview);
+            foreach ($this->previewService->getAvailablePreviewsForFile($fileId) as $preview) {
+                $this->previewService->deletePreview($preview);
             }
 
             // Get the preview to regenerate
-            $previewManager = \OC::$server->get(\OCP\IPreview::class);
-            $previewManager->getPreview($file, 32, 32, true, \OCP\IPreview::MODE_FILL);
+            $this->preview->getPreview($file, 32, 32, true, \OCP\IPreview::MODE_FILL);
         } catch (\Exception $e) {
             return;
         }
     }
 
     /**
-     * Get an instance of Imagick for the given blob.
+     * Get an instance of Imagick for the file at the given local path.
      *
-     * @param string $blob Blob of image data
+     * @param string $path Local filesystem path of the image
      *
      * @return \Imagick
      */
-    private static function getImagick(string $blob)
+    private static function getImagick(string $path)
     {
         // Check if Imagick is available
         if (!class_exists('Imagick')) {
@@ -641,13 +699,13 @@ final class ImageController extends GenericApiController
             $image = new \Imagick();
 
             // Check if image is safe
-            $image->pingImageBlob($blob);
+            $image->pingImage($path);
             if (!preg_match(IMAGICK_SAFE, $mime = $image->getImageMimeType())) {
                 throw Exceptions::Forbidden("Image type {$mime} not allowed");
             }
 
-            // Read the image blob
-            $image->readImageBlob($blob);
+            // Read the image file
+            $image->readImage($path);
 
             return $image;
         } catch (\ImagickException $e) {
