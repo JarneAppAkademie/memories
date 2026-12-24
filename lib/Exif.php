@@ -101,14 +101,9 @@ final class Exif
             throw new \Exception("Failed to get local file: {$ex->getMessage()}");
         }
 
-        // Check if path is valid
+        // Check if path is found
         if (!\is_string($path)) {
             throw new \Exception('Failed to get local file path');
-        }
-
-        // Check if file is readable
-        if (!is_readable($path)) {
-            throw new \Exception("File is not readable: {$path}");
         }
 
         $exif = self::getExifFromLocalPath($path);
@@ -129,6 +124,8 @@ final class Exif
      */
     public static function getExifFromLocalPath(string $path): array
     {
+        self::assertValidLocalFile($path);
+
         if (null !== self::$staticProc) {
             self::ensureStaticExiftoolProc();
 
@@ -337,6 +334,8 @@ final class Exif
      */
     public static function setExif(string $path, array $data): void
     {
+        self::assertValidLocalFile($path);
+
         $data['SourceFile'] = $path;
         $raw = json_encode([$data], JSON_UNESCAPED_UNICODE);
         $cmd = array_merge(self::getExiftool(), [
@@ -403,6 +402,8 @@ final class Exif
 
     public static function getBinaryExifProp(string $path, string $prop): string
     {
+        self::assertValidLocalFile($path);
+
         $cmd = array_merge(self::getExiftool(), [$prop, '-n', '-b', $path]);
 
         try {
@@ -417,6 +418,17 @@ final class Exif
     public static function getExifWithDuplicates(string $path): array
     {
         return self::getExifFromLocalPathWithSeparateProc($path, ['-U', '-G4']);
+    }
+
+    /** Line breaks would inject arguments into the stay_open process */
+    private static function assertValidLocalFile(string $path): void
+    {
+        if (preg_match('/[\r\n\x00]/', $path)) {
+            throw new \Exception('Invalid file path');
+        }
+        if (!is_file($path) || !is_readable($path)) {
+            throw new \Exception("File is not readable: {$path}");
+        }
     }
 
     private static function getExiftool(): array
