@@ -24,12 +24,14 @@ declare(strict_types=1);
 namespace OCA\Memories\Controller;
 
 use OCA\Memories\Exceptions;
+use OCA\Memories\Service\ResumableZip;
 use OCA\Memories\Util;
 use OCP\AppFramework\Http;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\Attribute\PublicPage;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\Files\File;
 use OCP\ICache;
 use OCP\ITempManager;
 use OCP\Security\ISecureRandom;
@@ -69,7 +71,7 @@ final class DownloadController extends GenericApiController
             throw new \Exception('Download handle collision');
         }
 
-        $cache->set($handle, [$name, $files], self::HANDLE_TTL);
+        $cache->set($handle, [$name, $files, $this->userSession->getUser()?->getUID()], self::HANDLE_TTL);
 
         return $handle;
     }
@@ -83,22 +85,22 @@ final class DownloadController extends GenericApiController
     public function file(string $handle): Http\Response
     {
         return Util::guardEx(function () use ($handle) {
-            $cache = $this->getCache();
-            $info = $cache->get($handle);
-
-            if ('HEAD' !== $this->request->getMethod()) {
-                $cache->remove($handle);
-            }
-
+            // Keep the handle until it expires, resuming a download needs it
+            $info = $this->getCache()->get($handle);
             if (null === $info) {
                 throw Exceptions::NotFound('handle');
+            }
+
+            // Session may have expired before resuming
+            if ($info[2] !== $this->userSession->getUser()?->getUID()) {
+                throw Exceptions::NotLoggedIn();
             }
 
             $name = $info[0].'-'.date('YmdHis');
             $fileIds = $info[1];
 
             /** @var int[] $fileIds */
-            $fileIds = array_filter(array_map('intval', $fileIds), static fn ($id) => $id > 0);
+            $fileIds = array_values(array_filter(array_map('intval', $fileIds), static fn ($id) => $id > 0));
 
             // Check if we have any valid ids
             if (0 === \count($fileIds)) {
@@ -118,9 +120,9 @@ final class DownloadController extends GenericApiController
     #[NoAdminRequired]
     #[NoCSRFRequired]
     #[PublicPage]
-    public function one(int $fileid, bool $resumable = true): Http\Response
+    public function one(int $fileid, bool $inline = true): Http\Response
     {
-        return Util::guardExDirect(function (Http\IOutput $out) use ($fileid, $resumable) {
+        return Util::guardExDirect(function (Http\IOutput $out) use ($fileid, $inline) {
             $file = $this->fs->getUserFile($fileid);
 
             // Check if we're allowed to download the file
@@ -132,84 +134,19 @@ final class DownloadController extends GenericApiController
             $size = (int) $file->getSize();
             $mimeType = $file->getMimeType();
             $isMedia = str_starts_with($mimeType, 'video/') || str_starts_with($mimeType, 'audio/');
+            $etag = $file->getEtag();
 
-            $rangeHeader = $this->request->getHeader('Range');
-            $isRange = false;
-            $seekStart = 0;
-            $seekEnd = max(0, $size - 1);
-
-            $sendRangeNotSatisfiable = static function () use ($out, $size): void {
-                $out->setHeader('HTTP/1.1 416 Range Not Satisfiable');
-                $out->setHeader("Content-Range: bytes */{$size}");
-                $out->setHeader('Accept-Ranges: bytes');
-                $out->setHeader('Content-Length: 0');
-            };
-
-            if ($resumable && !empty($rangeHeader)) {
-                // Parse Range header: bytes=... (take first range if comma-separated)
-                if (preg_match('/^\s*bytes\s*=\s*([^,\s]+)/i', $rangeHeader, $matches)) {
-                    $spec = $matches[1];
-
-                    // 1. Suffix range: -N (e.g. bytes=-500 -> last 500 bytes)
-                    if (preg_match('/^-(\d+)$/', $spec, $m)) {
-                        $suffixLength = (int) $m[1];
-                        if ($suffixLength <= 0 || 0 === $size) {
-                            $sendRangeNotSatisfiable();
-
-                            return;
-                        }
-                        $isRange = true;
-                        $seekStart = max(0, $size - $suffixLength);
-                        $seekEnd = $size - 1;
-                    }
-                    // 2. Open-ended range: N- (e.g. bytes=500- or bytes=0-)
-                    elseif (preg_match('/^(\d+)-$/', $spec, $m)) {
-                        $start = (int) $m[1];
-                        if ($start >= $size) {
-                            $sendRangeNotSatisfiable();
-
-                            return;
-                        }
-                        $isRange = true;
-                        $seekStart = $start;
-                        $seekEnd = $size - 1;
-                    }
-                    // 3. Closed range: N-M (e.g. bytes=0-499)
-                    elseif (preg_match('/^(\d+)-(\d+)$/', $spec, $m)) {
-                        $start = (int) $m[1];
-                        $end = (int) $m[2];
-                        if ($start > $end || $start >= $size) {
-                            $sendRangeNotSatisfiable();
-
-                            return;
-                        }
-                        $isRange = true;
-                        $seekStart = $start;
-                        $seekEnd = min($end, $size - 1);
-                    }
-
-                    // Malformed/unrecognized byte-range syntax is ignored per RFC 9110 (falls back to full content)
-                }
+            $range = $this->sendRange($out, $size, $etag);
+            if (null === $range) {
+                return;
             }
-
-            // Send partial content header if a range was requested
-            if ($isRange) {
-                $out->setHeader('HTTP/1.1 206 Partial Content');
-                $out->setHeader("Content-Range: bytes {$seekStart}-{$seekEnd}/{$size}");
-            }
-
-            // Accept ranges only if resumable
-            if ($resumable) {
-                $out->setHeader('Accept-Ranges: bytes');
-            }
+            [$seekStart, $seekEnd] = $range;
 
             // Set headers
-            $contentLength = (0 === $size) ? 0 : ($seekEnd - $seekStart + 1);
-            $out->setHeader('Content-Length: '.(string) $contentLength);
             $out->setHeader('Content-Type: '.$mimeType);
 
             // Range-seeking media players need a validator and permission to cache
-            if ($etag = $file->getEtag()) {
+            if ($etag) {
                 $out->setHeader('ETag: "'.$etag.'"');
             }
             if ($mtime = $file->getMTime()) {
@@ -219,7 +156,7 @@ final class DownloadController extends GenericApiController
 
             // Play media inline for in-browser playback; force a download for everything else
             $filename = str_replace('"', '\"', $file->getName());
-            $disposition = $isMedia && $resumable ? 'inline' : 'attachment';
+            $disposition = $isMedia && $inline ? 'inline' : 'attachment';
             $out->setHeader("Content-Disposition: {$disposition}; filename=\"{$filename}\"");
 
             // Prevent output from being buffered
@@ -287,6 +224,31 @@ final class DownloadController extends GenericApiController
         });
     }
 
+    /**
+     * Parse the first range of a Range header.
+     *
+     * @return null|array{}|array{int, int} First and last byte, empty for the full content, null if not satisfiable
+     */
+    public static function parseRange(string $header, int $size): ?array
+    {
+        // Malformed/unrecognized byte-range syntax is ignored per RFC 9110 (falls back to full content)
+        if (!preg_match('/^\s*bytes\s*=\s*(\d*)-(\d*)(?:[,\s]|$)/i', $header, $m) || '' === $m[1].$m[2]) {
+            return [];
+        }
+
+        // Suffix range: last N bytes
+        if ('' === $m[1]) {
+            $length = (int) $m[2];
+
+            return $length > 0 && $size > 0 ? [max(0, $size - $length), $size - 1] : null;
+        }
+
+        $start = (int) $m[1];
+        $end = '' === $m[2] ? $size - 1 : (int) $m[2];
+
+        return $start <= $end && $start < $size ? [$start, min($end, $size - 1)] : null;
+    }
+
     /** Cache for download handles. */
     private function getCache(): ICache
     {
@@ -294,112 +256,192 @@ final class DownloadController extends GenericApiController
     }
 
     /**
+     * Send the headers for the requested range of the content.
+     *
+     * @return null|array{int, int} First and last byte to send, null if not satisfiable
+     */
+    private function sendRange(Http\IOutput $out, int $size, string $etag): ?array
+    {
+        $out->setHeader('Accept-Ranges: bytes');
+
+        $header = $this->request->getHeader('Range');
+
+        // Content changed since the partial download, start over
+        $ifRange = $this->request->getHeader('If-Range');
+        if (str_starts_with($ifRange, '"') && $ifRange !== "\"{$etag}\"") {
+            $header = '';
+        }
+
+        $range = self::parseRange($header, $size);
+        if (null === $range) {
+            $out->setHeader('HTTP/1.1 416 Range Not Satisfiable');
+            $out->setHeader("Content-Range: bytes */{$size}");
+            $out->setHeader('Content-Length: 0');
+
+            return null;
+        }
+
+        if ([] === $range) {
+            $out->setHeader("Content-Length: {$size}");
+
+            return [0, max(0, $size - 1)];
+        }
+
+        [$start, $end] = $range;
+        $out->setHeader('HTTP/1.1 206 Partial Content');
+        $out->setHeader("Content-Range: bytes {$start}-{$end}/{$size}");
+        $out->setHeader('Content-Length: '.(string) ($end - $start + 1));
+
+        return $range;
+    }
+
+    /**
      * Download multiple files.
      *
-     * @param string $name    Name of zip file
-     * @param int[]  $fileIds
+     * @param string    $name    Name of zip file
+     * @param list<int> $fileIds
      */
     private function multiple(string $name, array $fileIds): Http\Response
     {
-        return Util::guardExDirect(function ($out) use ($name, $fileIds) {
+        return Util::guardExDirect(function (Http\IOutput $out) use ($name, $fileIds) {
             // Disable time limit
             @set_time_limit(0);
 
             // Ensure we can abort the request if user stops it
             ignore_user_abort(true);
 
-            // Create zip streamer
-            $streamer = new \ZipStreamer\ZipStreamer(['zip64' => true]);
+            [$entries, $sources] = $this->getZipEntries($fileIds);
+            $zip = new ResumableZip($entries, $this->getCache());
+            $etag = $zip->etag();
 
-            // Create a zip file
-            $streamer->sendHeaders("{$name}.zip");
+            $range = $this->sendRange($out, $zip->size(), $etag);
+            if (null === $range) {
+                return;
+            }
+
+            $filename = rawurlencode("{$name}.zip");
+            $out->setHeader('Content-Type: application/zip');
+            $out->setHeader("Content-Disposition: attachment; filename*=UTF-8''{$filename}; filename=\"{$filename}\"");
+            $out->setHeader("ETag: \"{$etag}\"");
+            $out->setHeader('Cache-Control: private, no-cache');
+            $out->setHeader('X-Accel-Buffering: no');
 
             // Quit if HEAD request
             if ('HEAD' === $this->request->getMethod()) {
                 return;
             }
 
-            // Multiple files might have the same name
-            // So we need to add a number to the end of the name
-            $nameCounts = [];
+            // Compression or buffering would break the content length or memory limit
+            @ini_set('zlib.output_compression', 'Off');
+            while (@ob_end_clean()) {
+            }
 
             /** @var ITempManager for clearing temp files */
             $tempManager = \OC::$server->get(ITempManager::class);
 
-            // Send each file
-            foreach ($fileIds as $fileId) {
-                if (connection_aborted()) {
-                    break;
+            $current = 0;
+            $open = static function (int $i) use ($sources, $tempManager, &$current) {
+                $current = $i;
+                $tempManager->clean();
+
+                $source = $sources[$i];
+                if ($source instanceof File) {
+                    $stream = $source->fopen('rb');
+                } else {
+                    $stream = fopen('php://memory', 'rw+');
+                    fwrite($stream, $source);
+                    rewind($stream);
                 }
 
-                /** @var false|resource */
-                $handle = false;
+                return $stream ?: throw new \Exception('Failed to open file');
+            };
 
-                /** @var ?\OCP\Files\File */
-                $file = null;
-
-                /** @var ?string */
-                $name = (string) $fileId;
-
-                try {
-                    // This checks permissions
-                    $file = $this->fs->getUserFile($fileId);
-                    $name = $file->getName();
-
-                    // Check if we're allowed to download the file
-                    if (!$this->fs->canDownload($file)) {
-                        throw new \Exception("Download forbidden: {$file->getName()}");
+            try {
+                foreach ($zip->stream($range[0], $range[1], $open) as $data) {
+                    $out->setOutput($data);
+                    if (connection_aborted()) {
+                        break;
                     }
-
-                    // Open file
-                    $handle = $file->fopen('rb');
-                    if (false === $handle) {
-                        throw new \Exception('Failed to open file');
-                    }
-
-                    // Handle duplicate names
-                    if (isset($nameCounts[$name])) {
-                        ++$nameCounts[$name];
-
-                        // add count before extension
-                        $extpos = strrpos($name, '.');
-                        if (false === $extpos) {
-                            $name .= " ({$nameCounts[$name]})";
-                        } else {
-                            $name = substr($name, 0, $extpos)." ({$nameCounts[$name]})".substr($name, $extpos);
-                        }
-                    } else {
-                        $nameCounts[$name] = 0;
-                    }
-
-                    // Add file to zip
-                    if (!$streamer->addFileFromStream($handle, $name, [])) {
-                        throw new \Exception('Failed to add file to zip');
-                    }
-                } catch (\Exception $e) {
-                    // create a dummy memory file with the error message
-                    $dummy = fopen('php://memory', 'rw+');
-                    fwrite($dummy, $e->getMessage());
-                    rewind($dummy);
-
-                    if (!$streamer->addFileFromStream($dummy, "{$name}_error.txt", [])) {
-                        throw new \Exception('Failed to add file to zip');
-                    }
-
-                    // close the dummy file
-                    fclose($dummy);
-                } finally {
-                    if (false !== $handle) {
-                        fclose($handle);
-                    }
-
-                    // Clear any temp files
-                    $tempManager->clean();
                 }
+            } catch (\Exception $e) {
+                // The size is already sent, so the download can only be cut off here.
+                // This changes the ETag; resuming starts over with an error file instead.
+                $this->getCache()->set("failed-{$entries[$current]['key']}", $e->getMessage(), 60 * 60);
+                $this->logger->error("Zip download failed at {$entries[$current]['name']}: {$e->getMessage()}", ['exception' => $e]);
+            } finally {
+                $tempManager->clean();
+            }
+        });
+    }
+
+    /**
+     * Get the zip entries and their sources: a file or the text of an error file.
+     *
+     * @param list<int> $fileIds
+     *
+     * @return array{list<array{key: string, name: string, size: int, mtime: int}>, list<File|string>}
+     */
+    private function getZipEntries(array $fileIds): array
+    {
+        $cache = $this->getCache();
+        $entries = $sources = $used = [];
+
+        foreach ($fileIds as $fileId) {
+            $name = (string) $fileId;
+
+            try {
+                // This checks permissions
+                $source = $this->fs->getUserFile($fileId);
+                $name = $source->getName();
+
+                // Check if we're allowed to download the file
+                if (!$this->fs->canDownload($source)) {
+                    throw new \Exception("Download forbidden: {$name}");
+                }
+
+                // The file cache may be outdated, but the size must be exact
+                $storage = $source->getStorage();
+                $size = $storage->isLocal() ? $storage->filesize($source->getInternalPath()) : false;
+                $size = (int) (false === $size ? $source->getSize() : $size);
+
+                $mtime = $source->getMTime();
+                $key = "{$fileId}-{$source->getEtag()}-{$size}";
+
+                /** @var ?string $error */
+                $error = $cache->get("failed-{$key}");
+                if (null !== $error) {
+                    throw new \Exception($error);
+                }
+            } catch (\Exception $e) {
+                // Add a text file with the error message
+                $source = $e->getMessage();
+                $name .= '_error.txt';
+                $size = \strlen($source);
+                $mtime = 0;
+                $key = sha1($source);
             }
 
-            // Done
-            $streamer->finalize();
-        });
+            $entries[] = ['key' => $key, 'name' => self::uniqueName($name, $used), 'size' => $size, 'mtime' => $mtime];
+            $sources[] = $source;
+        }
+
+        return [$entries, $sources];
+    }
+
+    /**
+     * Add a number before the extension if the name is already used.
+     *
+     * @param array<string, true> $used
+     */
+    private static function uniqueName(string $name, array &$used): string
+    {
+        $dot = strrpos($name, '.') ?: \strlen($name);
+        $unique = $name;
+        for ($i = 1; isset($used[mb_strtolower($unique)]); ++$i) {
+            $unique = substr($name, 0, $dot)." ({$i})".substr($name, $dot);
+        }
+        $used[mb_strtolower($unique)] = true;
+
+        return $unique;
     }
 }

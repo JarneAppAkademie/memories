@@ -37,7 +37,8 @@ Very important.
 - Deploy: push, then on the NAS `git pull && sudo scripts/deploy-aio.sh`.
 - No PHP, Go or Docker locally; phpunit and go tests only run on the NAS.
 - Fork additions: year view, grid zoom, select in viewer, album favorites
-  (`Image#favorite`), video frames (`Video#frame`, `Service/VideoFrame`), VA-API VBR.
+  (`Image#favorite`), video frames (`Video#frame`, `Service/VideoFrame`), VA-API VBR,
+  resumable zip downloads (`Service/ResumableZip`).
 - No fork releases, tags or upstream PRs without asking.
 
 ## Main Release Flow
